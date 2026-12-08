@@ -156,52 +156,47 @@ test('the mascot pane tracks what Claude is doing', async ($, on) => {
   expect(await desk.find({ type: 'Svg' })).toBeDefined()
 })
 
-test('/hud toggles the pane', async ($, on) => {
+test('/hud opens the pane, and again closes it', async ($, on) => {
   const calls: string[] = []
   setup(on, { paneCalls: calls })
   await $.session.start({ surface: 'terminal', isInteractive: true, cwd: '/work' })
   await $.command.run({ command: 'hud', args: '' })
   await $.command.run({ command: 'hud', args: '' })
-  expect(calls).toEqual(['open', 'close', 'open'])
+  expect(calls).toEqual(['open', 'close'])
 })
 
-async function paneWithTab($, tab: string) {
-  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
-  await ui.press({ key: 'tab-' + tab })
-  return ui
-}
+const panel = ($) => $.ui.mount({ ...PANE, surface: 'terminal' })
 
-test('tasks tab mirrors the plan', async ($, on) => {
+test('the plan shows while it has open steps, then goes away', async ($, on) => {
   setup(on)
   await $.session.start({ surface: 'terminal', isInteractive: true, cwd: '/work' })
-  await $.tool.call({
-    tool: 'TodoWrite',
-    todos: [
-      { content: 'write parser', status: 'completed', activeForm: 'x' },
-      { content: 'add tests', status: 'in_progress', activeForm: 'x' },
-      { content: 'update docs', status: 'pending', activeForm: 'x' },
-    ],
-  })
-  const ui = await paneWithTab($, 'tasks')
-  expect(await ui.find({ type: 'Text', text: '· 1/3' })).toBeDefined()
+  const todos = (last: string) => [
+    { content: 'write parser', status: 'completed', activeForm: 'x' },
+    { content: 'add tests', status: last, activeForm: 'x' },
+  ]
+  await $.tool.call({ tool: 'TodoWrite', todos: todos('in_progress') })
+  let ui = await panel($)
   expect(await ui.find({ type: 'Text', text: '[x] write parser' })).toBeDefined()
   expect(await ui.find({ type: 'Text', text: '[>] add tests' })).toBeDefined()
-  expect(await ui.find({ type: 'Text', text: '[ ] update docs' })).toBeDefined()
+  await ui.unmount()
+  await $.tool.call({ tool: 'TodoWrite', todos: todos('completed') })
+  ui = await panel($)
+  expect(await ui.find({ type: 'Text', text: '[x] add tests' })).toBeUndefined()
 })
 
-test('files tab shows line counts and new files', async ($, on) => {
+test('changed files show line counts and new files', async ($, on) => {
   setup(on)
   await $.session.start({ surface: 'terminal', isInteractive: true, cwd: '/work' })
   await $.tool.call({ tool: 'Edit', file_path: '/work/src/auth.ts' })
   await $.tool.call({ tool: 'Write', file_path: '/work/src/new.ts' })
-  const ui = await paneWithTab($, 'files')
+  const ui = await panel($)
   expect(await ui.find({ type: 'Button', key: 'copy-0' })).toMatchObject({ props: { label: 'src/auth.ts' } })
   expect(await ui.find({ type: 'Text', text: '+12' })).toBeDefined()
   expect(await ui.find({ type: 'Text', text: '-3' })).toBeDefined()
   expect(await ui.find({ type: 'Text', text: 'new' })).toBeDefined()
 })
 
-test('cmds tab marks passes, failures, and blocks', async ($, on) => {
+test('only failed or blocked commands show, without the rtk prefix', async ($, on) => {
   mock.clock(on)
   on('session.start', () => ({ cwd: '/work' }))
   on('session.repo', () => ({ value: null }))
@@ -209,42 +204,37 @@ test('cmds tab marks passes, failures, and blocks', async ($, on) => {
   on('ui.open', () => ({ value: { isPlaced: true } }))
   on('tool.call', ($, e) => {
     if (e.tool === 'AskUserQuestion') return { result: { answers: { [e.questions[0].question]: 'Deny' } } }
-    if (e.command === 'npm test') return { result: { stdout: '', stderr: 'boom', interrupted: false }, isError: true }
+    if (e.command === 'rtk npm test') return { result: { stdout: '', stderr: 'boom', interrupted: false }, isError: true }
     return { result: { stdout: 'ok', stderr: '', interrupted: false } }
   })
   await $.session.start({ surface: 'terminal', isInteractive: true, cwd: '/work' })
   await $.tool.call({ tool: 'Bash', command: 'ls' })
-  await $.tool.call({ tool: 'Bash', command: 'npm test' })
+  await $.tool.call({ tool: 'Bash', command: 'rtk npm test' })
   await $.tool.call({ tool: 'Bash', command: 'git push' })
-  const ui = await paneWithTab($, 'cmds')
-  expect(await ui.find({ type: 'Text', text: '· ✗1' })).toBeDefined()
-  expect(await ui.find({ type: 'Text', text: '•' })).toBeDefined()
+  const ui = await panel($)
   expect(await ui.find({ type: 'Text', text: '✗' })).toBeDefined()
-  expect(await ui.find({ type: 'Text', text: '⊘' })).toBeDefined()
   expect(await ui.find({ type: 'Text', text: 'npm test' })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: '⊘' })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: 'git push' })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: 'ls' })).toBeUndefined()
 })
 
-test('git tab shows ahead, stash, and unpushed commits', async ($, on) => {
+test('unpushed commits show as one status line', async ($, on) => {
   setup(on)
   await $.session.start({ surface: 'terminal', isInteractive: true, cwd: '/work' })
-  const ui = await paneWithTab($, 'git')
-  expect(await ui.find({ type: 'Text', text: '· ↑2' })).toBeDefined()
-  expect(await ui.find({ type: 'Text', text: '↑2' })).toBeDefined()
-  expect(await ui.find({ type: 'Text', text: 'origin/feature/x' })).toBeDefined()
-  expect(await ui.find({ type: 'Text', text: 'stash: 1' })).toBeDefined()
-  expect(await ui.find({ type: 'Text', text: '  abc1234 fix auth' })).toBeDefined()
+  const ui = await panel($)
+  expect(await ui.find({ type: 'Text', text: '↑2 unpushed' })).toBeDefined()
 })
 
-test('/hud <tab> jumps to that tab, and the arrows cycle tabs', async ($, on) => {
-  setup(on)
+test('a quiet session shows just the mascot and the readout', async ($, on) => {
+  mock.clock(on)
+  on('session.start', () => ({ cwd: '/work' }))
+  on('session.repo', () => ({ value: null }))
+  for (const n of ['ui.toast', 'ui.blit', 'command.register']) on(n, () => ({ value: undefined }))
+  on('ui.open', () => ({ value: { isPlaced: true } }))
   await $.session.start({ surface: 'terminal', isInteractive: true, cwd: '/work' })
-  await $.command.run({ command: 'hud', args: 'git' })
-  let ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
-  expect(await ui.find({ type: 'Text', text: 'stash: 1' })).toBeDefined()
-  await ui.press({ key: 'tab-next' })
-  expect(await ui.find({ key: 'tab-ci' })).toMatchObject({ props: { dimColor: false } })
-  await ui.press({ key: 'tab-prev' })
-  await ui.press({ key: 'tab-prev' })
-  expect(await ui.find({ type: 'Text', text: '// no shell commands yet' })).toBeDefined()
-  expect(await ui.find({ key: 'tab-next' })).toMatchObject({ props: { action: 'app:diffFileListDown' } })
+  const ui = await panel($)
+  expect(await ui.find({ type: 'Raster', key: 'mascot' })).toBeDefined()
+  expect(await ui.find({ type: 'Button', key: 'copy-0' })).toBeUndefined()
+  expect(await ui.find({ key: 'status' })).toBeUndefined()
 })

@@ -62,30 +62,6 @@ export function logPath(abs, root, home) {
   return (underHome ? '~/' : '') + tail
 }
 
-// The sessions in a daily note, in order:
-// [{ id, time, project, span, turns, files, xp }]
-export function parseNote(text) {
-  const out = []
-  const re = /<!-- rai:(\S+) -->\r?\n([\s\S]*?)\r?\n<!-- \/rai -->/g
-  let m
-  while ((m = re.exec(String(text || '')))) {
-    const lines = m[2].split(/\r?\n/)
-    const head = (lines.find((l) => l.startsWith('## ')) || '').slice(3).split(' · ')
-    const stats = lines.find((l) => /^- \d+ turns? /.test(l)) || ''
-    const filesLine = lines.find((l) => l.startsWith('- files (')) || ''
-    out.push({
-      id: m[1],
-      time: head[0] || '',
-      project: (head[1] || '').replace(/^\[\[([^\]]*)\]\]/, '$1'),
-      span: head[2] || '',
-      turns: Number((stats.match(/^- (\d+) turn/) || [])[1] || 0),
-      xp: Number((stats.match(/\+(\d+) XP/) || [])[1] || 0),
-      files: Number((filesLine.match(/^- files \((\d+)/) || [])[1] || 0),
-    })
-  }
-  return out
-}
-
 // A session's totals with this run's added onto its earlier runs' (base, or
 // null for a fresh session). Counts add up and the earliest start wins. A
 // file's +/- comes from git and already covers earlier runs, so the newer

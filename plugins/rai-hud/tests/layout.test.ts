@@ -52,19 +52,16 @@ test('a wide sidebar draws the full scene, at 2x when there is room', async ($, 
   await $.session.start({ surface: 'terminal', isInteractive: true, cwd: '/work' })
   let ui = await $.ui.mount(pane(62, 'dock'))
   expect(await ui.find({ key: 'mascot' })).toMatchObject({ props: { columns: 60, rows: 18 } })
-  expect(await ui.find({ key: 'tab-tasks' })).toMatchObject({ props: { label: '☐' } })
   await ui.unmount()
   ui = await $.ui.mount(pane(124, 'dock', 100))
   expect(await ui.find({ key: 'mascot' })).toMatchObject({ props: { columns: 120, rows: 36 } })
 })
 
-test('a narrow sidebar draws the mini scene and shortens the tabs', async ($, on) => {
+test('a narrow sidebar draws the mini scene', async ($, on) => {
   setup(on)
   await $.session.start({ surface: 'terminal', isInteractive: true, cwd: '/work' })
   const ui = await $.ui.mount(pane(34, 'dock'))
   expect(await ui.find({ key: 'mascot' })).toMatchObject({ props: { columns: 30, rows: 10 } })
-  expect(await ui.find({ key: 'tab-tasks' })).toMatchObject({ props: { label: '☐' } })
-  expect(await ui.find({ key: 'tab-files' })).toMatchObject({ props: { label: '≡' } })
 })
 
 test('above the prompt in a short window, the mini scene still shows', async ($, on) => {
@@ -100,33 +97,27 @@ const BAND = {
   props: { hasSurvey: false, isWorking: false, maxRows: 3, bodyColumns: 80, scroll: { offset: 0, bodyRows: 3 }, view: {} },
 } as const
 
-test('in a narrow terminal the mascot rides in the band, and your prompt places the sidebar', async ($, on) => {
+test('the sidebar starts off: no pane, no band mascot, and a prompt leaves it off', async ($, on) => {
   mock.clock(on)
-  const opens: boolean[] = []
-  let calls = 0
+  let opens = 0
   on('session.start', () => ({ cwd: '/work' }))
   on('session.repo', () => ({ value: null }))
   on('store.get', () => ({ value: undefined }))
   for (const n of ['ui.toast', 'ui.blit', 'ui.close', 'command.register', 'store.set']) on(n, () => ({ value: undefined }))
   on('process.run', () => ({ value: { exitCode: 0, stdout: '', stderr: '' } }))
-  // Unasked at startup it waits; behind the prompt it's placed
   on('ui.open', () => {
-    calls += 1
-    const isPlaced = calls > 1
-    opens.push(isPlaced)
-    return { value: isPlaced ? { isPlaced } : { isPlaced, reason: 'narrow' } }
+    opens += 1
+    return { value: { isPlaced: true } }
   })
   on('prompt.submit', ($, e) => ({ text: e.text }))
   on('ui.render', () => ({ type: 'Box', props: {}, children: [] }))
   await $.session.start({ surface: 'terminal', isInteractive: true, cwd: '/work' })
-  let band = await $.ui.mount(BAND)
-  expect(await band.find({ type: 'Text', text: /^U.ᴥ.U/ })).toBeDefined()
-  // The session opens with the boot animation
-  expect(await band.find({ type: 'Text', text: '[BOOT]' })).toBeDefined()
+  const band = await $.ui.mount(BAND)
+  expect(await band.find({ type: 'Text', text: /^U.ᴥ.U/ })).toBeUndefined()
   await band.unmount()
   await $.prompt.submit({ text: 'hello' })
-  expect(opens).toEqual([false, true])
-  band = await $.ui.mount(BAND)
-  expect(await band.find({ type: 'Text', text: /^U.ᴥ.U/ })).toBeUndefined()
+  expect(opens).toBe(0)
+  // /hud still opens it for this session
+  await $.command.run({ command: 'hud', args: '' })
+  expect(opens).toBe(1)
 })
-

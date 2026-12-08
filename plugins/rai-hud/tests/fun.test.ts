@@ -62,7 +62,8 @@ test('crossing a level shows LEVEL UP, toasts, and plays the fanfare', async ($,
   expect(sounds).toEqual(['levelup'])
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
   expect(await ui.find({ type: 'Text', text: 'LEVELUP' })).toBeDefined()
-  expect(await ui.find({ type: 'Text', text: 'lvl 2' })).toBeDefined()
+  // The level lives on the turn-end line now, not in the sidebar
+  expect(await ui.find({ type: 'Text', text: 'lvl 2' })).toBeUndefined()
 })
 
 test('long turns chime, short ones stay quiet, guards sound the siren', async ($, on) => {

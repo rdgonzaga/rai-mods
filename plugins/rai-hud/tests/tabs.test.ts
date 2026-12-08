@@ -10,7 +10,7 @@ const PANE = {
 
 const SECRET = 'rk_' + 'live9f8e7d6c5b4a3f2e1d'
 
-// A Windows repo at C:/work with a .env file, an open PR, and node on :3000
+// A Windows repo at C:/work with a .env file and an open PR
 function setup(on, { answer = 'Deny', pr = true } = {}) {
   const clock = mock.clock(on)
   const asked: string[] = []
@@ -37,9 +37,7 @@ function setup(on, { answer = 'Deny', pr = true } = {}) {
         { name: 'lint', bucket: 'fail', workflow: 'ci' },
         { name: 'e2e', bucket: 'pending', workflow: 'ci' },
       ])
-    } else if (a.startsWith('netstat'))
-      stdout = '  TCP    0.0.0.0:3000           0.0.0.0:0              LISTENING       4242\r\n  TCP    0.0.0.0:135            0.0.0.0:0              LISTENING       1\r\n'
-    else if (a.startsWith('tasklist')) stdout = '"node.exe","4242","Console","1","90,000 K"\r\n"svchost.exe","1","Services","0","1 K"\r\n'
+    }
     return { value: { exitCode, stdout, stderr } }
   })
   for (const n of ['ui.toast', 'ui.blit', 'ui.close', 'command.register']) on(n, () => ({ value: undefined }))
@@ -56,7 +54,7 @@ function setup(on, { answer = 'Deny', pr = true } = {}) {
 
 async function start($, clock) {
   await $.session.start({ surface: 'terminal', isInteractive: true, cwd: 'C:\\work' })
-  // Let the first CI and ports polls run
+  // Let the first CI poll run
   await clock.advance(1000)
 }
 
@@ -87,34 +85,18 @@ test('secret guard leaves .env files and ordinary code alone', async ($, on) => 
   expect(asked).toEqual([])
 })
 
-test('ci tab shows the PR, review, and checks with failures first', async ($, on) => {
+test('failing CI shows one line that opens the PR', async ($, on) => {
   const { clock } = setup(on)
   await start($, clock)
-  await $.command.run({ command: 'hud', args: 'ci' })
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
-  expect(await ui.find({ type: 'Text', text: '· ✗1' })).toBeDefined()
-  expect(await ui.find({ type: 'Text', text: '#42 Add auth' })).toBeDefined()
-  expect(await ui.find({ type: 'Text', text: 'approved' })).toBeDefined()
-  expect(await ui.find({ type: 'Text', text: 'lint' })).toBeDefined()
-  expect(await ui.find({ key: 'ci-open' })).toBeDefined()
+  expect(await ui.find({ type: 'Button', key: 'ci-open' })).toMatchObject({ props: { label: 'ci ✗1' } })
+  // An approved review needs no look
+  expect(await ui.find({ key: 'ci-review' })).toBeUndefined()
 })
 
-test('ci tab says when the branch has no PR', async ($, on) => {
+test('no PR, no CI line', async ($, on) => {
   const { clock } = setup(on, { pr: false })
   await start($, clock)
-  await $.command.run({ command: 'hud', args: 'ci' })
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
-  expect(await ui.find({ type: 'Text', text: '// no PR for feat/x' })).toBeDefined()
-})
-
-test('ports tab lists dev servers, not system ports', async ($, on) => {
-  const { clock } = setup(on)
-  await start($, clock)
-  await $.command.run({ command: 'hud', args: 'ports' })
-  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
-  expect(await ui.find({ type: 'Text', text: '· 1' })).toBeDefined()
-  expect(await ui.find({ type: 'Button', key: 'open-3000' })).toBeDefined()
-  expect(await ui.find({ type: 'Text', text: 'node' })).toBeDefined()
-  expect(await ui.find({ type: 'Text', text: 'web' })).toBeDefined()
-  expect(await ui.find({ type: 'Button', key: 'open-135' })).toBeUndefined()
+  expect(await ui.find({ key: 'ci-open' })).toBeUndefined()
 })

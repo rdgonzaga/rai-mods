@@ -36,15 +36,14 @@ The dog comes from `art/rottweiler.png` (a generated illustration, background re
 
 `/hud style off` hands everything back to stock Claude Code.
 
-**Sidebar.** Under the mascot: one readout row (`EXEC  npm test   lvl 4 ▰▰▰▱▱`), a strip of tab icons `☐ ≡ > ⎇ ✓ ⇄ ◷` (a red `•` marks failed commands or checks), and a header naming the open tab and its count (`‹ files · 3 ──── ›`).
+**Sidebar.** Under the mascot: one readout row (`EXEC  npm test`), then only what needs a look, each part shown only when there's something in it:
 
-1. **tasks**: Claude's current plan
-2. **files**: files changed this session with `+/-` line counts. Press a path to copy it
-3. **cmds**: last 8 shell commands with ✓ / ✗ / ⊘
-4. **git**: ahead/behind, stashes, unpushed commits. `f` fetches
-5. **ci**: the branch's PR, review state and checks via `gh`. `o` opens, `r` refreshes
-6. **ports**: dev servers listening locally. Press a port to open it in the browser
-7. **today**: today's sessions from the journal, across every project, with yours marked `▸`. Needs `/hud journal <dir>`
+- Claude's plan, while it has open steps
+- files changed this session with `+/-` line counts. Press a path to copy it
+- failed (`✗`) or blocked (`⊘`) shell commands, the last 3
+- one status line: `↑2 unpushed`, `↓1 behind`, `ci ✗1`, `changes requested`. Press the CI part to open the PR
+
+A quiet session is just the mascot and the readout. A leading `rtk ` (from the rtk hook) is dropped from commands.
 
 **Guards.** These hold the tool call and ask Authorize / Deny:
 
@@ -66,7 +65,7 @@ Both skip `claude -p` runs, so scripts never hang on a dialog. `/hud guard off` 
 - guards: push ✓ allowed, secret ⊘ denied
 ```
 
-"about" is the session's first prompt, cut to one line (skipped if it holds a secret). The project links to a note with the repo's name (or an `aliases:` entry for it), edited Claude memory notes link to their mirrored copies, and each new day links back to the previous one, so the notes join the rest of the vault's graph. The section is rewritten after every turn, so a crash still leaves the log, and parallel sessions each keep their own. A resumed session adds onto its entry rather than starting it over. The **today** tab reads it back. It's off until you set a folder; `/hud journal off` stops it. Scripts and sessions with no turns write nothing.
+"about" is the session's first prompt, cut to one line (skipped if it holds a secret). The project links to a note with the repo's name (or an `aliases:` entry for it), edited Claude memory notes link to their mirrored copies, and each new day links back to the previous one, so the notes join the rest of the vault's graph. The section is rewritten after every turn, so a crash still leaves the log, and parallel sessions each keep their own. A resumed session adds onto its entry rather than starting it over. It's off until you set a folder; `/hud journal off` stops it. Scripts and sessions with no turns write nothing.
 
 **Sounds.** A soft chime when a 15s+ turn finishes, two gentle pulses on guard prompts, an arpeggio on level up. On Windows they play through PowerShell, since `$.audio` has no player there. Regenerate them with `python sounds/make_sounds.py`.
 
@@ -76,15 +75,12 @@ Both skip `claude -p` runs, so scripts never hang on a dialog. `/hud guard off` 
 
 | | |
 | --- | --- |
-| `Ctrl+↑` / `Ctrl+↓` | previous / next tab, from the prompt |
-| `Ctrl+X` `Tab` | focus the sidebar, then move between icons and press Enter |
-| `/hud` | show or hide the sidebar |
-| `/hud files` (or `git`, `ci`, `3`…) | jump to a tab |
+| `/hud` | show or hide the sidebar (this session only) |
 | `/hud mute` | toggle sounds |
 | `/hud style` (`on` / `off`) | toggle the restyle of Claude Code's rows |
 | `/hud journal <dir>` / `off` | start or stop the session journal |
 
-The sidebar opens by itself in terminals 144+ columns wide. In a narrower one the mascot rides in the band until your first prompt, which places the sidebar at any width.
+The sidebar is off by default. `/hud` opens it for the current session; every new session starts with it off again.
 
 ## Files
 
@@ -92,7 +88,7 @@ The sidebar opens by itself in terminals 144+ columns wide. In a narrower one th
 - `hooks/sprite.js`: the scene and its animation. Run `node preview.mjs` (or `node preview.mjs mini`) to see every state
 - `hooks/dogart.js`: generated dog pixels; rebuild with `python art/build_dog.py`
 - `hooks/style.js`: tool tags, verbs, and row formatting for the restyle
-- `hooks/scan.js`: secret patterns and port parsing
+- `hooks/scan.js`: secret patterns
 - `art/`: the source illustration and its build script
 - `sounds/`: WAV effects and the script that makes them
 - `tests/`: `claude plugin test`

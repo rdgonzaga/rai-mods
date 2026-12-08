@@ -1,5 +1,5 @@
 import { expect, mock, test } from 'claude-code/testing'
-import { dayOf, formatSection, upsertSection, logPath, parseNote, prevDay, summaryOf, aboutIn, addTotals } from '../hooks/journal.js'
+import { dayOf, formatSection, upsertSection, logPath, prevDay, summaryOf, aboutIn, addTotals } from '../hooks/journal.js'
 
 // ── journal.js units ───────────────────────────────────────────────────────
 
@@ -114,16 +114,6 @@ test('files outside the repo log as ~/… with "edited", not a full path and +0 
   expect(text).toContain('`~/.claude/CLAUDE.md` edited')
 })
 
-test('a daily note parses back into its sessions', () => {
-  const note = upsertSection(upsertSection('', 'abc', formatSection(DATA), 'd'), 'def', formatSection({ ...DATA, id: 'def', project: 'raigon', branch: '', turns: 1, xp: 0, files: [] }), 'd')
-  expect(parseNote(note)).toEqual([
-    { id: 'abc', time: '14:32–15:10', project: 'rai-mods (main)', span: '38m', turns: 6, xp: 212, files: 2 },
-    { id: 'def', time: '14:32–15:10', project: 'raigon', span: '38m', turns: 1, xp: 0, files: 0 },
-  ])
-  // Windows line endings, as git may leave them
-  expect(parseNote(note.replace(/\n/g, '\r\n'))).toHaveLength(2)
-})
-
 // ── Wired into the session ─────────────────────────────────────────────────
 
 function setup(on, { journalDir = 'C:/vault/Journal' } = {}) {
@@ -212,37 +202,6 @@ test('totals add up, the earliest start wins, newer file stats replace older', (
   expect([t.turns, t.tools, t.xp]).toEqual([3, 4, 5])
   expect(t.files).toEqual([['f', { add: 4, del: 1, isNew: false }], ['g', { add: 1, del: 0, isNew: true }]])
   expect(t.guards).toHaveLength(1)
-})
-
-const PANE = {
-  plugin: 'rai-hud',
-  component: 'Pane',
-  requestId: 'rai-hud',
-  surface: 'terminal',
-  viewport: { columns: 160, rows: 40 },
-  props: { title: 'rai//hud', isFocused: false, bodyColumns: 62, placement: 'dock', scroll: { offset: 0, bodyRows: 30 }, view: {} },
-} as const
-
-test('the today tab lists this session and the others in the note', async ($, on) => {
-  const { files } = setup(on)
-  // Another session already logged today (the mock clock's day)
-  files.set('C:\\vault\\Journal\\' + dayOf(0) + '.md',upsertSection('', 'other', formatSection({ ...DATA, id: 'other', project: 'raigon', branch: '' }), dayOf(0)))
-  await $.session.start({ surface: 'terminal', isInteractive: true, cwd: 'C:\\work' })
-  await turn($, 't1')
-  await $.command.run({ command: 'hud', args: 'today' })
-  const ui = await $.ui.mount(PANE as any)
-  expect(await ui.find({ type: 'Text', text: '· 2' })).toBeDefined()
-  expect(await ui.find({ type: 'Text', text: 'raigon' })).toBeDefined()
-  expect(await ui.find({ type: 'Text', text: '▸' })).toBeDefined()
-  expect(await ui.find({ type: 'Text', text: '    1 turn' })).toBeDefined()
-})
-
-test('the today tab says how to turn the journal on', async ($, on) => {
-  setup(on, { journalDir: '' })
-  await $.session.start({ surface: 'terminal', isInteractive: true, cwd: 'C:\\work' })
-  await $.command.run({ command: 'hud', args: 'today' })
-  const ui = await $.ui.mount(PANE as any)
-  expect(await ui.find({ type: 'Text', text: '// journal off · /hud journal <dir> to log sessions' })).toBeDefined()
 })
 
 test('with no journal dir set, nothing is written', async ($, on) => {

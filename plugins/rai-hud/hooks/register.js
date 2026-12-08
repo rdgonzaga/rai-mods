@@ -7,9 +7,9 @@
 // text is the only thing Claude ever sees (as a tool result, only when you block).
 
 import { dims, pixels, cellsOf, asSvg, scaleGrid, scaleFor, face } from './sprite.js'
-import { findSecret, envValues, isSecretHome, mask, parseWindowsPorts, parseLsofPorts, portHint } from './scan.js'
+import { findSecret, envValues, isSecretHome, mask } from './scan.js'
 import { clip, clipStart, baseName, relPathOf, tagFor, targetFor, detailFor, statusFor, groupSummary, verbFor, turnSummary } from './style.js'
-import { dayOf, formatSection, upsertSection, logPath, parseNote, prevDay, summaryOf, aboutIn, addTotals } from './journal.js'
+import { dayOf, formatSection, upsertSection, logPath, prevDay, summaryOf, aboutIn, addTotals } from './journal.js'
 
 // ── Pane and mascot ────────────────────────────────────────────────────────
 const PANE = 'rai-hud'
@@ -17,16 +17,13 @@ const FRAME_MS = 250
 const SLEEP_AFTER_MS = 2 * 60 * 1000
 const GIT_POLL_MS = 30 * 1000
 const CI_POLL_MS = 60 * 1000
-const PORT_POLL_MS = 20 * 1000
-const TODAY_POLL_MS = 30 * 1000
 let paneOpen = false
 // Whether the surface actually drew the pane. Opened unasked, it waits for a
 // terminal 144 columns wide; opened behind your prompt, it shows at any width.
 let placed = false
-// You closed it yourself (/hud or Esc): don't reopen it on the next prompt
-let userClosed = false
-const TABS = ['tasks', 'files', 'cmds', 'git', 'ci', 'ports', 'today']
-let tab = 'tasks'
+// Off until you ask for it with /hud; closed again (/hud or Esc), it stays
+// closed. Starts true so sessions open without the sidebar or the band mascot.
+let userClosed = true
 let mood = 'IDLE'
 let moodUntil = 0 // when a timed mood (DONE, STOPPED) falls back to IDLE
 let lastActivity = 0
@@ -148,18 +145,16 @@ let toolCalls = 0
 let turnFiles = new Set()
 
 // ── Sidebar data ───────────────────────────────────────────────────────────
-// 1: Claude's plan, from its task tools. { key, subject, status }
+// Claude's plan, from its task tools. { key, subject, status }
 let plan = []
-// 2: files Claude changed this session. path -> { add, del, isNew }
+// Files Claude changed this session. path -> { add, del, isNew }
 const files = new Map()
-// 3: recent shell commands. { at, cmd, state: 'run' | 'ok' | 'fail' | 'deny' }
+// Recent shell commands. { at, cmd, state: 'run' | 'ok' | 'fail' | 'deny' }
 let cmds = []
-// 4: push state
+// Push state
 let git = { upstream: '', ahead: 0, behind: 0, stash: 0, unpushed: [], fetching: false }
-// 5: the branch's pull request and its checks
+// The branch's pull request and its checks
 let ci = { pr: null, checks: [], error: '', loading: false, checkedAt: 0 }
-// 6: dev servers listening on this machine. { port, name, pid }
-let ports = []
 
 // ── Journal ────────────────────────────────────────────────────────────────
 // Where the daily notes go (`/hud journal <dir>`); empty means off
@@ -169,8 +164,6 @@ let guardOffRepos = []
 let sessionCwd = ''
 let sessionId = ''
 let homeDir = ''
-// 7: today's sessions, read back from the daily note. See parseNote.
-let today = []
 // This session's totals, for its journal section
 let sessionStartedAt = 0
 let turnsDone = 0
@@ -196,8 +189,13 @@ function moodForTool(tool) {
   return 'WORKING'
 }
 
+// A shell command as you'd read it: the rtk hook may wrap it as "rtk <cmd>"
+function bareCmd(cmd) {
+  return String(cmd).replace(/^rtk\s+/, '')
+}
+
 function targetOf(e) {
-  const raw = e.file_path || e.path || e.pattern || e.command || e.url || e.description || ''
+  const raw = e.file_path || e.path || e.pattern || (e.command && bareCmd(e.command)) || e.url || e.description || ''
   const s = String(raw)
   return clip(/[\\/]/.test(s) && !/\s/.test(s) ? baseName(s) : s, 22)
 }
@@ -205,20 +203,6 @@ function targetOf(e) {
 // Path relative to the repo root, with forward slashes
 function relPath(abs) {
   return relPathOf(abs, repoRoot)
-}
-
-// The ci tab's badge: ✓, ✗2, or … while checks run
-function ciBadge() {
-  if (!ci.pr) return ''
-  const fail = ci.checks.filter((c) => c.bucket === 'fail' || c.bucket === 'cancel').length
-  const pend = ci.checks.filter((c) => c.bucket === 'pending').length
-  if (fail) return ' ✗' + fail
-  if (pend) return ' …'
-  return ci.checks.length ? ' ✓' : ' #' + ci.pr.number
-}
-
-function clock(ms) {
-  return new Date(ms).toTimeString().slice(0, 8)
 }
 
 // Which risky git action a shell command is, or null
@@ -361,15 +345,6 @@ async function pollGit($) {
   if (JSON.stringify(git) !== before) $.ui.invalidate('ui.render')
 }
 
-async function fetchRemote($) {
-  git = { ...git, fetching: true }
-  $.ui.invalidate('ui.render')
-  await git$($, ['fetch', '--quiet'], 30000)
-  git = { ...git, fetching: false }
-  await refreshGitState($)
-  $.ui.invalidate('ui.render')
-}
-
 // Read .env files at the repo root and one level into apps/ and packages/
 async function loadEnvSecrets($) {
   envSecrets = []
@@ -435,21 +410,6 @@ async function refreshCi($) {
   }
 }
 
-async function refreshPorts($) {
-  try {
-    if (isWindows) {
-      const ns = await $.process.run(['netstat', '-ano', '-p', 'tcp'], { timeoutMs: 10000 })
-      const tl = await $.process.run(['tasklist', '/fo', 'csv', '/nh'], { timeoutMs: 10000 })
-      ports = parseWindowsPorts(ns.stdout, tl.stdout)
-    } else {
-      const ls = await $.process.run(['lsof', '-iTCP', '-sTCP:LISTEN', '-P', '-n'], { timeoutMs: 10000 })
-      ports = parseLsofPorts(ls.stdout)
-    }
-  } catch {
-    ports = []
-  }
-}
-
 async function openUrl($, url) {
   try {
     if (isWindows) await $.process.run(['cmd', '/c', 'start', '', url])
@@ -468,13 +428,6 @@ async function pollCi($) {
   const before = JSON.stringify([ci.pr, ci.checks, ci.error])
   await refreshCi($)
   if (JSON.stringify([ci.pr, ci.checks, ci.error]) !== before) $.ui.invalidate('ui.render')
-}
-
-async function pollPorts($) {
-  if (!paneOpen) return
-  const before = JSON.stringify(ports)
-  await refreshPorts($)
-  if (JSON.stringify(ports) !== before) $.ui.invalidate('ui.render')
 }
 
 // Play one of sounds/*.wav without waiting for it. Windows terminals have no
@@ -564,7 +517,6 @@ async function writeJournal($) {
     }
     const after = upsertSection(before, sessionId, section, day, prev)
     await $.fs.write(path, after)
-    if (day === dayOf(await $.clock.now())) today = parseNote(after)
   } catch {
     // A missing or locked vault shouldn't break the session
   }
@@ -572,27 +524,6 @@ async function writeJournal($) {
 
 function notePath(day) {
   return journalDir.replace(/[\\/]+$/, '') + '/' + day + '.md'
-}
-
-// Re-read today's note, which other sessions write too
-async function refreshToday($) {
-  if (!journalDir) {
-    today = []
-    return
-  }
-  try {
-    const path = notePath(dayOf(await $.clock.now()))
-    today = (await $.fs.exists(path)) ? parseNote(await $.fs.read(path)) : []
-  } catch {
-    today = []
-  }
-}
-
-async function pollToday($) {
-  if (!paneOpen || tab !== 'today') return
-  const before = JSON.stringify(today)
-  await refreshToday($)
-  if (JSON.stringify(today) !== before) $.ui.invalidate('ui.render')
 }
 
 // Add XP, reading the store first since other sessions add to it too.
@@ -651,10 +582,6 @@ async function openPane($) {
   }
 }
 
-function cycleTab(step) {
-  tab = TABS[(TABS.indexOf(tab) + step + TABS.length) % TABS.length]
-}
-
 export function register(on) {
   on('session.start', async ($, e, next) => {
     interactive = e.isInteractive
@@ -670,7 +597,6 @@ export function register(on) {
     } catch {
       homeDir = ''
     }
-    await refreshToday($)
     if (interactive) {
       $.ui.toast('[+] rai-hud online :: git-guard ARMED')
       // A short boot animation, then idle
@@ -679,18 +605,13 @@ export function register(on) {
       $.clock.every(FRAME_MS, () => tick($))
       $.clock.every(GIT_POLL_MS, () => pollGit($))
       $.clock.every(CI_POLL_MS, () => pollCi($))
-      $.clock.every(PORT_POLL_MS, () => pollPorts($))
-      $.clock.every(TODAY_POLL_MS, () => pollToday($))
       // First fill, without holding up the session start
       $.clock.after(500, () => pollCi($))
-      $.clock.after(800, () => pollPorts($))
-      // Opens by itself only in a wide terminal; /hud opens it anywhere
-      await openPane($)
       try {
         await $.command.register({
           name: 'hud',
-          description: 'Toggle the rai-hud sidebar, or jump to a tab',
-          argumentHint: '[tasks|files|cmds|git|ci|ports|today|mute|style|journal <dir>|journal off]',
+          description: 'Toggle the rai-hud sidebar',
+          argumentHint: '[mute|style|guard on|guard off|journal <dir>|journal off]',
           immediate: true,
         })
       } catch {
@@ -701,7 +622,6 @@ export function register(on) {
   })
 
   on('command.run', { command: 'hud' }, async ($, e) => {
-    // "/hud files" or "/hud 2": open the sidebar on that tab
     const arg = String(e.args || '').trim().toLowerCase()
     if (arg === 'mute' || arg === 'unmute') {
       muted = arg === 'mute' ? !muted : false
@@ -753,17 +673,9 @@ export function register(on) {
           // Keep it for this session at least
         }
         if (journalDir) await writeJournal($)
-        await refreshToday($)
         $.ui.invalidate('ui.render')
       }
       $.ui.toast(journalDir ? '[+] journal :: ' + journalDir : '[-] journal off · /hud journal <dir> to start')
-      return {}
-    }
-    const pick = TABS.find((t, i) => arg && (t.startsWith(arg) || arg === String(i + 1)))
-    if (pick) {
-      tab = pick
-      if (!paneOpen) await openPane($)
-      $.ui.invalidate('ui.render')
       return {}
     }
     if (paneOpen && placed) {
@@ -1034,16 +946,14 @@ export function register(on) {
     return next({ ...e, props: { ...e.props, text: '[i] ' + e.props.text } })
   })
 
-  // The sidebar: mascot, readout, tabs, and the open tab's panel
+  // The sidebar: mascot, readout, and one panel of what needs a look
   on('ui.render', { component: 'Pane' }, async ($, e, next) => {
     if (e.requestId !== PANE) return next(e)
     placed = true
     const { Box, Text, Button, Raster, Svg } = $.ui.resolve(e)
     const props = e.props || {}
     const width = Math.max(20, props.bodyColumns || 40)
-    const narrow = width < 46
     const color = MOOD_COLOR[mood] || 'green'
-    const redraw = () => $.ui.invalidate('ui.render')
 
     // Size the mascot to the sidebar: the full scene from 60 columns (2x from
     // 120), the mini scene from 30, else a one-line face. Short windows step down.
@@ -1074,12 +984,7 @@ export function register(on) {
     // (a target, a path, a command) gives up columns and gets the …
     const pin = (el) => Box({ flexShrink: 0, children: [el] })
 
-    // One row: "EXEC  npm test          lvl 4 ▰▰▰▱▱"
-    const level = levelOf(xp)
-    const floor = xpFor(level)
-    const ceil = xpFor(level + 1)
-    const barLen = inner >= 36 ? 5 : 0
-    const filled = Math.round(((xp - floor) / (ceil - floor)) * barLen)
+    // One row: "EXEC  npm test". Level and XP live on the turn-end line.
     const busyTarget = target && mood !== 'IDLE' && mood !== 'SLEEP'
     const readout = [
       Box({
@@ -1092,95 +997,20 @@ export function register(on) {
             flexGrow: 1,
             children: [Text({ dimColor: true, wrap: 'truncate', children: [busyTarget ? target : MOOD_LINE[mood]] })],
           }),
-          Box({
-            flexDirection: 'row',
-            flexShrink: 0,
-            columnGap: 1,
-            children: [
-              Text({ color: 'yellow', children: ['lvl ' + level] }),
-              ...(barLen ? [Text({ color: 'yellow', dimColor: true, children: ['▰'.repeat(filled) + '▱'.repeat(barLen - filled)] })] : []),
-              ...(muted ? [Text({ dimColor: true, children: ['🔇'] })] : []),
-            ],
-          }),
+          ...(muted ? [pin(Text({ dimColor: true, children: ['🔇'] }))] : []),
         ],
       }),
     ]
     if (isNight()) readout.push(Text({ color: 'red', children: [nightLine()] }))
 
-    // Tab strip: one icon per tab, the open one bright, a red dot on a tab
-    // that needs a look. The header under it names the open tab and its count.
-    const done = plan.filter((t) => t.status === 'completed').length
-    const fails = cmds.filter((c) => c.state === 'fail').length
-    const ciFails = ci.checks.filter((c) => c.bucket === 'fail' || c.bucket === 'cancel').length
-    const TAB_INFO = {
-      tasks: { icon: '☐', count: plan.length ? done + '/' + plan.length : '' },
-      files: { icon: '≡', count: files.size ? String(files.size) : '' },
-      cmds: { icon: '>', count: fails ? '✗' + fails : cmds.length ? String(cmds.length) : '', alert: fails > 0 },
-      git: { icon: '⎇', count: git.ahead ? '↑' + git.ahead : '' },
-      ci: { icon: '✓', count: ciBadge().trim(), alert: ciFails > 0 },
-      ports: { icon: '⇄', count: ports.length ? String(ports.length) : '' },
-      today: { icon: '◷', count: today.length ? String(today.length) : '' },
-    }
-    const strip = Box({
-      flexDirection: 'row',
-      columnGap: inner >= 26 ? 2 : 1,
-      children: TABS.map((id) =>
-        Box({
-          key: 'tabbox-' + id,
-          flexDirection: 'row',
-          children: [
-            Button({
-              key: 'tab-' + id,
-              label: TAB_INFO[id].icon,
-              plain: true,
-              dimColor: tab !== id,
-              onPress: () => {
-                tab = id
-                redraw()
-              },
-            }),
-            ...(TAB_INFO[id].alert ? [Text({ color: 'red', children: ['•'] })] : []),
-          ],
-        }),
-      ),
-    })
-    // ‹ and › borrow the /diff panel's Ctrl+Up / Ctrl+Down, which do nothing
-    // while that panel is closed, so tabs switch straight from the prompt
-    const arrow = (key, label, action, step) =>
-      Button({
-        key,
-        label,
-        action,
-        plain: true,
-        dimColor: true,
-        onPress: () => {
-          cycleTab(step)
-          redraw()
-        },
-      })
-    // "‹ files · 3 ─────── ›". The rule gets exactly the columns left over, so
-    // it never squeezes the tab name; one column spare for wide glyphs.
-    const count = TAB_INFO[tab].count
-    const used = 1 + 1 + tab.length + (count ? 1 + 2 + count.length : 0) + 1 + 1 + 1 + 1
-    const header = Box({
-      flexDirection: 'row',
-      columnGap: 1,
-      children: [
-        arrow('tab-prev', '‹', 'app:diffFileListUp', -1),
-        pin(Text({ bold: true, children: [tab] })),
-        ...(count ? [pin(Text({ dimColor: true, children: ['· ' + count] }))] : []),
-        Text({ dimColor: true, children: ['─'.repeat(Math.max(1, inner - used))] }),
-        arrow('tab-next', '›', 'app:diffFileListDown', 1),
-      ],
-    })
-
+    // One panel, only what needs a look: the plan while it has open steps,
+    // files changed, failed commands, and unpushed work or failing CI.
     const dim = (s) => Text({ dimColor: true, wrap: 'truncate', children: [s] })
-    let body = []
+    const sections = []
 
-    if (tab === 'tasks') {
-      if (!plan.length) body = [dim('// no active plan')]
-      else
-        body = plan.slice(0, 14).map((t) =>
+    if (plan.some((t) => t.status !== 'completed')) {
+      sections.push(
+        plan.slice(0, 8).map((t) =>
           Text({
             color: t.status === 'in_progress' ? 'yellow' : 'green',
             bold: t.status === 'in_progress',
@@ -1188,232 +1018,94 @@ export function register(on) {
             wrap: 'truncate',
             children: [(t.status === 'completed' ? '[x] ' : t.status === 'in_progress' ? '[>] ' : '[ ] ') + t.subject],
           }),
-        )
-      if (plan.length > 14) body.push(dim('  +' + (plan.length - 14) + ' more'))
+        ),
+      )
+      if (plan.length > 8) sections[sections.length - 1].push(dim('  +' + (plan.length - 8) + ' more'))
     }
 
-    if (tab === 'files') {
-      if (!files.size) body = [dim('// no files changed yet')]
-      else {
-        const list = [...files.entries()]
-        // "src/auth.ts            +12  -3"; pressing the path copies it
-        body = list.slice(0, 12).map(([p, s], i) => {
-          const stat = s.isNew ? 'new' : s.add || s.del ? '' : '±0'
-          const statLen = stat ? stat.length : String(s.add).length + String(s.del).length + 4
-          return Box({
-            key: 'file-' + i,
-            flexDirection: 'row',
-            columnGap: 2,
-            children: [
-              Box({
-                flexGrow: 1,
-                children: [
-                  Button({
-                    key: 'copy-' + i,
-                    label: clipStart(relPath(p), Math.max(8, inner - statLen - 2)),
-                    plain: true,
-                    onPress: async (pe) => {
-                      await $.ui.copy({ text: p, surface: pe.surface })
-                      $.ui.toast('[+] copied ' + baseName(p))
-                    },
-                  }),
-                ],
-              }),
-              stat
-                ? pin(Text({ color: s.isNew ? 'cyan' : 'gray', children: [stat] }))
-                : Box({
-                    flexDirection: 'row',
-                    flexShrink: 0,
-                    columnGap: 2,
-                    children: [
-                      Text({ color: 'green', children: ['+' + s.add] }),
-                      Text({ color: 'red', children: ['-' + s.del] }),
-                    ],
-                  }),
-            ],
-          })
-        })
-        if (list.length > 12) body.push(dim('  +' + (list.length - 12) + ' more'))
-      }
-    }
-
-    if (tab === 'cmds') {
-      if (!cmds.length) body = [dim('// no shell commands yet')]
-      else
-        body = cmds.map((c, i) => {
-          const mark = { run: '…', ok: '✓', fail: '✗', deny: '⊘' }[c.state]
-          const tone = { run: 'yellow', ok: 'green', fail: 'red', deny: 'red' }[c.state]
-          // "✓  npm test                    14:02"
-          return Box({
-            key: 'cmd-' + i,
-            flexDirection: 'row',
-            columnGap: 2,
-            children: [
-              pin(Text({ color: tone, children: [mark] })),
-              Box({ flexGrow: 1, children: [Text({ ...(c.state === 'ok' ? {} : { color: tone }), wrap: 'truncate', children: [clip(c.cmd, inner)] })] }),
-              ...(narrow ? [] : [pin(Text({ dimColor: true, children: [clock(c.at).slice(0, 5)] }))]),
-            ],
-          })
-        })
-    }
-
-    if (tab === 'git') {
-      if (!repoRoot) body = [dim('// not a git repo')]
-      else {
-        const head = git.upstream
-          ? Box({
-              flexDirection: 'row',
-              columnGap: 1,
+    if (files.size) {
+      const list = [...files.entries()]
+      // "src/auth.ts            +12  -3"; pressing the path copies it
+      const rows = list.slice(0, 8).map(([p, s], i) => {
+        const stat = s.isNew ? 'new' : s.add || s.del ? '' : '±0'
+        const statLen = stat ? stat.length : String(s.add).length + String(s.del).length + 4
+        return Box({
+          key: 'file-' + i,
+          flexDirection: 'row',
+          columnGap: 2,
+          children: [
+            Box({
+              flexGrow: 1,
               children: [
-                Text({ color: git.ahead ? 'yellow' : 'green', bold: true, children: ['↑' + git.ahead] }),
-                Text({ color: git.behind ? 'red' : 'green', bold: true, children: ['↓' + git.behind] }),
-                Text({ dimColor: true, wrap: 'truncate', children: [git.upstream] }),
+                Button({
+                  key: 'copy-' + i,
+                  label: clipStart(relPath(p), Math.max(8, inner - statLen - 2)),
+                  plain: true,
+                  onPress: async (pe) => {
+                    await $.ui.copy({ text: p, surface: pe.surface })
+                    $.ui.toast('[+] copied ' + baseName(p))
+                  },
+                }),
               ],
-            })
-          : Text({ color: 'yellow', children: ['[!] no upstream :: never pushed'] })
-        body = [head]
-        if (git.stash) body.push(Text({ color: 'cyan', children: ['stash: ' + git.stash] }))
-        if (git.unpushed.length) {
-          body.push(dim(git.upstream ? 'unpushed:' : 'local commits:'))
-          git.unpushed.forEach((l, i) =>
-            body.push(Text({ color: 'green', wrap: 'truncate', children: ['  ' + l] })),
-          )
-        } else if (git.upstream) {
-          body.push(dim('// in sync with remote'))
-        }
-        body.push(
-          Button({
-            key: 'fetch',
-            label: git.fetching ? 'fetching…' : 'fetch',
-            hotkey: 'f',
-            plain: true,
-            onPress: () => fetchRemote($),
-          }),
-        )
-      }
+            }),
+            stat
+              ? pin(Text({ color: s.isNew ? 'cyan' : 'gray', children: [stat] }))
+              : Box({
+                  flexDirection: 'row',
+                  flexShrink: 0,
+                  columnGap: 2,
+                  children: [
+                    Text({ color: 'green', children: ['+' + s.add] }),
+                    Text({ color: 'red', children: ['-' + s.del] }),
+                  ],
+                }),
+          ],
+        })
+      })
+      if (list.length > 8) rows.push(dim('  +' + (list.length - 8) + ' more'))
+      sections.push(rows)
     }
 
-    if (tab === 'ci') {
-      if (!repoRoot) body = [dim('// not a git repo')]
-      else if (ci.error) body = [Text({ color: 'red', wrap: 'truncate', children: ['[!] ' + ci.error] })]
-      else if (!ci.pr) body = [dim(ci.checkedAt ? '// no PR for ' + branch : '// checking…')]
-      else {
-        const pr = ci.pr
-        const review =
-          { APPROVED: ['approved', 'green'], CHANGES_REQUESTED: ['changes requested', 'red'], REVIEW_REQUIRED: ['review pending', 'yellow'] }[
-            pr.reviewDecision
-          ] || ['no review', 'gray']
-        body = [
-          Text({ color: 'green', bold: true, wrap: 'truncate', children: ['#' + pr.number + ' ' + pr.title] }),
+    // Failed or blocked commands only; the ones that worked need no look
+    const bad = cmds.filter((c) => c.state === 'fail' || c.state === 'deny').slice(0, 3)
+    if (bad.length) {
+      sections.push(
+        bad.map((c, i) =>
           Box({
+            key: 'cmd-' + i,
             flexDirection: 'row',
             columnGap: 1,
             children: [
-              Text({ color: pr.state === 'OPEN' ? 'green' : 'magenta', children: [(pr.isDraft ? 'draft' : pr.state.toLowerCase())] }),
-              Text({ dimColor: true, children: ['·'] }),
-              Text({ color: review[1], children: [review[0]] }),
+              pin(Text({ color: 'red', children: [c.state === 'fail' ? '✗' : '⊘'] })),
+              Box({ flexGrow: 1, children: [Text({ color: 'red', wrap: 'truncate', children: [bareCmd(c.cmd)] })] }),
             ],
           }),
-        ]
-        if (!ci.checks.length) body.push(dim('// no checks'))
-        const order = { fail: 0, cancel: 1, pending: 2, pass: 3, skipping: 4 }
-        const sorted = [...ci.checks].sort((a, b) => (order[a.bucket] ?? 5) - (order[b.bucket] ?? 5))
-        for (const c of sorted.slice(0, 10)) {
-          const mark = { pass: '✓', fail: '✗', pending: '…', cancel: '⊘', skipping: '-' }[c.bucket] || '?'
-          const tone = { pass: 'green', fail: 'red', pending: 'yellow', cancel: 'red', skipping: 'gray' }[c.bucket] || 'gray'
-          body.push(
-            Box({
-              flexDirection: 'row',
-              columnGap: 1,
-              children: [
-                Text({ color: tone, bold: true, children: [mark] }),
-                Text({ color: tone, wrap: 'truncate', children: [c.name] }),
-              ],
-            }),
-          )
-        }
-        if (sorted.length > 10) body.push(dim('  +' + (sorted.length - 10) + ' more'))
-        body.push(
-          Box({
-            flexDirection: 'row',
-            columnGap: 2,
-            children: [
-              Button({ key: 'ci-open', label: 'open PR', hotkey: 'o', plain: true, onPress: () => openUrl($, pr.url) }),
-              Button({
-                key: 'ci-refresh',
-                label: ci.loading ? 'checking…' : 'refresh',
-                hotkey: 'r',
-                plain: true,
-                onPress: async () => {
-                  await refreshCi($)
-                  redraw()
-                },
-              }),
-            ],
-          }),
-        )
-      }
+        ),
+      )
     }
 
-    // Today's sessions from the journal, this one highlighted:
-    //   12:38–12:50 rai-mods (main) 12m
-    //     6 turns · 6 files · +73xp
-    if (tab === 'today') {
-      if (!journalDir) body = [dim('// journal off · /hud journal <dir> to log sessions')]
-      else if (!today.length) body = [dim('// no sessions logged today')]
-      else {
-        body = []
-        for (const s of today.slice(-8).reverse()) {
-          const mine = s.id === sessionId
-          body.push(
-            Box({
-              key: 'day-' + s.id,
-              flexDirection: 'row',
-              columnGap: 1,
-              children: [
-                pin(Text({ color: mine ? 'green' : 'gray', children: [mine ? '▸' : ' '] })),
-                pin(Text(mine ? { color: 'green', children: [s.time] } : { dimColor: true, children: [s.time] })),
-                Box({
-                  flexGrow: 1,
-                  children: [Text({ ...(mine ? { color: 'green', bold: true } : {}), wrap: 'truncate', children: [s.project] })],
-                }),
-                pin(Text({ dimColor: true, children: [s.span] })),
-              ],
-            }),
-          )
-          const bits = [s.turns + (s.turns === 1 ? ' turn' : ' turns')]
-          if (s.files) bits.push(s.files + (s.files === 1 ? ' file' : ' files'))
-          if (s.xp) bits.push('+' + s.xp + 'xp')
-          body.push(dim('    ' + bits.join(' · ')))
-        }
-        if (today.length > 8) body.push(dim('  +' + (today.length - 8) + ' earlier'))
-      }
+    // "↑2 unpushed · ci ✗1", each part only when it's true
+    const status = []
+    if (repoRoot) {
+      if (git.ahead) status.push(Text({ color: 'yellow', children: ['↑' + git.ahead + ' unpushed'] }))
+      else if (!git.upstream && git.unpushed.length) status.push(Text({ color: 'yellow', children: ['never pushed'] }))
+      if (git.behind) status.push(Text({ color: 'red', children: ['↓' + git.behind + ' behind'] }))
+      const ciFails = ci.checks.filter((c) => c.bucket === 'fail' || c.bucket === 'cancel').length
+      if (ci.pr && ciFails)
+        status.push(Button({ key: 'ci-open', label: 'ci ✗' + ciFails, plain: true, children: [Text({ color: 'red', children: ['ci ✗' + ciFails] })], onPress: () => openUrl($, ci.pr.url) }))
+      if (ci.pr && ci.pr.reviewDecision === 'CHANGES_REQUESTED')
+        status.push(Button({ key: 'ci-review', label: 'changes requested', plain: true, children: [Text({ color: 'red', children: ['changes requested'] })], onPress: () => openUrl($, ci.pr.url) }))
+    }
+    if (status.length) {
+      const parts = []
+      status.forEach((el, i) => {
+        if (i) parts.push(Text({ dimColor: true, children: ['·'] }))
+        parts.push(el)
+      })
+      sections.push([Box({ key: 'status', flexDirection: 'row', columnGap: 1, children: parts })])
     }
 
-    if (tab === 'ports') {
-      if (!ports.length) body = [dim('// no dev servers listening')]
-      else
-        body = ports.slice(0, 12).map((pt, i) =>
-          // ":3000  node            vite / next"; pressing the port opens it
-          Box({
-            key: 'port-' + i,
-            flexDirection: 'row',
-            columnGap: 2,
-            children: [
-              pin(Button({
-                key: 'open-' + pt.port,
-                label: (':' + pt.port).padEnd(6),
-                plain: true,
-                onPress: () => openUrl($, 'http://localhost:' + pt.port),
-              })),
-              Box({ flexGrow: 1, children: [Text({ color: 'cyan', wrap: 'truncate', children: [pt.name] })] }),
-              pin(Text({ dimColor: true, children: [portHint(pt.port)] })),
-            ],
-          }),
-        )
-    }
-
-    // mascot · readout · tabs + header · the open tab, a blank line between each
+    // mascot · readout · each section, a blank line between
     return Box({
       flexDirection: 'column',
       children: [
@@ -1424,8 +1116,7 @@ export function register(on) {
           paddingRight: PAD,
           children: [
             Box({ flexDirection: 'column', marginTop: sprite ? 1 : 0, children: readout }),
-            Box({ flexDirection: 'column', marginTop: 1, children: [strip, header] }),
-            Box({ flexDirection: 'column', marginTop: 1, children: body }),
+            ...sections.map((rows) => Box({ flexDirection: 'column', marginTop: 1, children: rows })),
           ],
         }),
       ],
