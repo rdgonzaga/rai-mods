@@ -14,6 +14,7 @@ My [Claude Code mods](https://code.claude.com/docs/en/plugins/mods/overview). Ne
 | Mod | What it does |
 | --- | --- |
 | [rai-hud](plugins/rai-hud) | Hacker-themed HUD: pixel mascot, sidebar (tasks, files, cmds, git, CI, ports), git and secret guards, XP, sounds. Zero tokens. |
+| [media-view](plugins/media-view) | `/view` shows images and videos, with sound, in a split pane. Windows Terminal 1.22+ and ffmpeg. Zero tokens. |
 
 ## Developing
 

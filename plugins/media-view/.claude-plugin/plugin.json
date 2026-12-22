@@ -1,0 +1,6 @@
+{
+  "name": "media-view",
+  "version": "0.1.0",
+  "description": "View images and videos (with sound) in a split pane beside Claude Code. Type /view. Needs Windows Terminal 1.22+ and ffmpeg.",
+  "author": { "name": "Rainer Gonzaga" }
+}

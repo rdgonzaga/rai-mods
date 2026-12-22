@@ -1,0 +1,4 @@
+{
+  "description": "media-view hooks module",
+  "modules": ["./register.js"]
+}
