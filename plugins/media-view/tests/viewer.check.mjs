@@ -1,7 +1,7 @@
 // node tests/viewer.check.mjs: decodes the viewer's own sixel and compares it with the source pixels.
 import assert from 'node:assert/strict'
 import { fileURLToPath } from 'node:url'
-import { cropFor, fit, readFrame, readImage, resolveArgs, sixel, toIndexed, probe } from '../viewer.mjs'
+import { cropFor, fit, forPlayer, readFrame, readImage, resolveArgs, sixel, toIndexed, probe } from '../viewer.mjs'
 
 function decode(buf, w, h) {
   const s = buf.toString('latin1'), body = s.slice(s.indexOf('q') + 1, s.lastIndexOf('\x1b')).replace(/^"[\d;]+/, '')
@@ -31,6 +31,11 @@ assert.deepEqual(fit(100, 100, 800, 960), [100, 100])
 assert.throws(() => resolveArgs(['nope.png']), /Not found/)
 assert.throws(() => resolveArgs([fileURLToPath(import.meta.url)]), /Not an image/)
 assert.equal(cropFor({ by: 1, x: 0.5, y: 0.5 }), '')
+const here = fileURLToPath(import.meta.url)
+assert.equal(forPlayer('a.mp4'), 'a.mp4')
+assert.equal(forPlayer('a.mp4', { 'a.mp4': here }), here)
+assert.equal(forPlayer('b.mp4', { 'a.mp4': here }), 'b.mp4')
+assert.equal(forPlayer('a.mp4', { 'a.mp4': 'gone.mp4' }), 'a.mp4')
 const file = process.argv[2]
 if (file) {
   const i = probe(file), [w, h] = fit(i.width, i.height, 900, 900), t = performance.now()

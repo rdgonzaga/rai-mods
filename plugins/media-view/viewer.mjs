@@ -2,6 +2,7 @@
 // Image and video viewer for terminals with Sixel graphics (Windows Terminal 1.22+).
 //   node viewer.mjs <file|folder>...            view in this terminal
 //   node viewer.mjs --pane [--focus] <file>...  view in a split pane, reusing one that's open
+//   ... --full <file>                         the o key opens this one instead (when <file> is a small preview)
 //   node viewer.mjs --close                     close that pane
 // ffmpeg decodes, ffplay plays the sound. No npm packages.
 import { spawn, spawnSync } from 'node:child_process'
@@ -9,6 +10,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
+import { isMainThread, parentPort, Worker, workerData } from 'node:worker_threads'
 
 const IMAGE = new Set(['.png', '.jpg', '.jpeg', '.webp', '.bmp', '.avif', '.tif', '.tiff'])
 const VIDEO = new Set(['.mp4', '.mov', '.webm', '.mkv', '.m4v', '.avi', '.gif'])
@@ -29,6 +31,12 @@ export function owner(file = ALIVE) {
 }
 const send = (msg) => { fs.writeFileSync(REQUEST + '.tmp', JSON.stringify(msg)); fs.renameSync(REQUEST + '.tmp', REQUEST) }
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
+/** Waits until `due` (performance.now() time). Windows timers run up to 16 ms late, so the last stretch is polled. */
+const until = async (due) => {
+  const left = due - performance.now()
+  if (left > 18) await sleep(left - 17)
+  while (performance.now() < due) await new Promise(setImmediate)
+}
 
 // ---------- finding files ----------
 
@@ -60,6 +68,12 @@ export function resolveArgs(args) {
   if (!files.length) throw new Error('No images or videos in ' + args.map((a) => path.resolve(a)).join(', '))
   return files
 }
+
+/** What the o key opens: the full-quality file when the viewer was given one that exists, or the file itself. */
+export const forPlayer = (file, full) => (full?.[file] && fs.existsSync(full[file]) ? full[file] : file)
+
+/** Opens a file in the default Windows app. Quoted by hand, because explorer splits an unquoted path on commas. */
+const openOutside = (file, fail) => spawn('explorer.exe', [`"${file}"`], { detached: true, stdio: 'ignore', windowsVerbatimArguments: true }).on('error', fail).unref()
 
 // ---------- sixel ----------
 
@@ -157,10 +171,22 @@ export function sixel(index, w, y0, y1, palette) {
   return Buffer.from(out.subarray(0, at))
 }
 
+/** The strips of a picture that differ from `shown` (updated here), as [strip number, sixel bytes]. */
+export function changed(index, w, h, palette, shown) {
+  const strips = []
+  for (let y = 0, i = 0; y < h; y += STRIP, i++) {
+    const y1 = Math.min(h, y + STRIP), strip = Buffer.from(index.buffer, index.byteOffset + y * w, (y1 - y) * w)
+    if (shown[i] && shown[i].equals(strip)) continue
+    shown[i] = strip
+    strips.push([i, sixel(index, w, y, y1, palette)])
+  }
+  return strips
+}
+
 // ---------- ffmpeg ----------
 
 export function probe(file) {
-  const r = spawnSync('ffprobe', ['-v', 'error', '-show_entries', 'stream=codec_type,width,height:stream_side_data=rotation:format=duration', '-of', 'json', file],
+  const r = spawnSync('ffprobe', ['-v', 'error', '-show_entries', 'stream=codec_type,width,height,avg_frame_rate:stream_side_data=rotation:format=duration', '-of', 'json', file],
     { encoding: 'utf8', windowsHide: true })
   if (r.error) throw new Error('ffprobe is missing. Install ffmpeg first.')
   let j = {}
@@ -168,7 +194,9 @@ export function probe(file) {
   const v = (j.streams || []).find((s) => s.codec_type === 'video')
   if (!v || !v.width) throw new Error('Cannot read ' + path.basename(file))
   const turned = (v.side_data_list || []).some((s) => Math.abs(s.rotation || 0) % 180 === 90)
+  const [a, b] = (v.avg_frame_rate || '').split('/').map(Number)
   return {
+    fps: a > 0 && b > 0 ? Math.max(1, Math.min(60, a / b)) : 30,
     width: turned ? v.height : v.width, height: turned ? v.width : v.height,
     duration: Number(j.format?.duration) || 0, audio: j.streams.some((s) => s.codec_type === 'audio'),
   }
@@ -201,19 +229,20 @@ export async function readImage(file, w, h, crop = '') {
     '-frames:v', '1', ...RAW])
 }
 
-/** One palette for the whole video, from its keyframes, so colors don't flicker. */
+/** One palette for the whole video, from its keyframes, so colors don't flicker. 128 colors without
+    dithering is 40% less for the terminal to read; paused frames get the full 256. */
 async function videoPalette(file) {
   const s = fs.statSync(file)
-  const png = path.join(DIR, `pal-${Buffer.from(file).toString('base64url').slice(-60)}-${s.size}-${Math.round(s.mtimeMs)}.png`)
+  const png = path.join(DIR, `pal128-${Buffer.from(file).toString('base64url').slice(-60)}-${s.size}-${Math.round(s.mtimeMs)}.png`)
   if (!fs.existsSync(png))
-    await ff(['-y', '-skip_frame', 'nokey', '-i', file, '-vf', 'scale=320:-2,palettegen=max_colors=256:reserve_transparent=0', '-frames:v', '1', '-update', '1', png])
+    await ff(['-y', '-skip_frame', 'nokey', '-i', file, '-vf', 'scale=320:-2,palettegen=max_colors=128:reserve_transparent=0', '-frames:v', '1', '-update', '1', png])
   return png
 }
 
 /** Raw frames from `from` seconds on. */
 async function* frames(file, pal, from, fps, w, h, crop, hold) {
   const p = spawn('ffmpeg', ['-v', 'error', '-nostdin', '-ss', String(from), '-i', file, '-i', pal, '-filter_complex',
-    `[0:v]fps=${fps},${crop}scale=${w}:${h}:flags=bicubic[v];[v][1:v]paletteuse=dither=bayer:bayer_scale=5`, ...RAW],
+    `[0:v]fps=${fps},${crop}scale=${w}:${h}:flags=bicubic[v];[v][1:v]paletteuse=dither=none`, ...RAW],
   { windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] })
   hold.proc = p
   const size = w * h * 3
@@ -229,6 +258,49 @@ async function* frames(file, pal, from, fps, w, h, crop, hold) {
   } finally { p.kill() }
 }
 
+// ---------- encoding ahead, on its own thread ----------
+
+const AHEAD = 6 // frames ready before they are due
+
+/** The worker: decodes and encodes, at most AHEAD frames past what the viewer has taken. */
+async function encodeAhead({ file, pal, from, fps, w, h, crop }) {
+  const hold = {}, colors = newPalette(), shown = []
+  let credit = AHEAD, wake
+  parentPort.on('message', (m) => {
+    if (m === 'stop') { hold.proc?.kill(); process.exit() } // ends this thread only
+    credit++; wake?.()
+  })
+  for await (const rgb of frames(file, pal, from, fps, w, h, crop, hold)) {
+    const strips = changed(toIndexed(rgb, w * h, colors).index, w, h, colors, shown)
+    while (credit <= 0) await new Promise((r) => (wake = r))
+    credit--
+    parentPort.postMessage(strips)
+  }
+  parentPort.postMessage(null)
+}
+
+/** Encoded frames in order. `take()` gives null at the end or after `kill()`. */
+function encoder(job) {
+  const worker = new Worker(new URL(import.meta.url), { workerData: { encode: job } }), ready = []
+  let ended = false, error = null, wake
+  const on = () => { wake?.(); wake = null }
+  worker.on('message', (m) => { if (m) ready.push(m); else { ended = true; worker.postMessage('stop') } on() })
+  worker.on('error', (e) => { error = e; ended = true; on() })
+  worker.on('exit', () => { ended = true; on() })
+  const filled = async (n) => { while (ready.length < n && !ended) await new Promise((r) => (wake = r)) }
+  return {
+    filled,
+    async take() {
+      await filled(1)
+      if (error) throw error
+      if (!ready.length) return null
+      if (!ended) worker.postMessage('more')
+      return ready.shift()
+    },
+    kill() { ready.length = 0; ended = true; worker.postMessage('stop'); on() },
+  }
+}
+
 // ---------- the viewer ----------
 
 async function view(files, opts) {
@@ -236,10 +308,10 @@ async function view(files, opts) {
   if (!tty.isTTY || !process.stdin.isTTY) throw new Error('Run this in a terminal, or add --pane.')
   fs.mkdirSync(DIR, { recursive: true })
   const me = String(process.pid), other = owner()
-  if (other && other !== 'opening') { send({ files }); return } // one viewer at a time
+  if (other && other !== 'opening') { send({ files, full: opts.full }); return } // one viewer at a time
   fs.writeFileSync(ALIVE, me)
-  let list = files, pos = 0, info, time = 0, paused = false, muted = opts.mute, stop = false, turn = 0
-  let cell = [10, 20], canSixel = null, shown = [], layout = '', zoom = { by: 1, x: 0.5, y: 0.5 }, audio = null, hold = {}, note = '', stats = { shown: 0, skipped: 0, ms: 0, acks: 0 }
+  let list = files, full = opts.full, pos = 0, info, time = 0, paused = false, muted = opts.mute, stop = false, turn = 0
+  let cell = [10, 20], canSixel = null, layout = '', zoom = { by: 1, x: 0.5, y: 0.5 }, audio = null, hold = {}, note = '', stats = { shown: 0, skipped: 0, ms: 0, acks: 0 }
   const waits = []
   const write = (b) => new Promise((r) => tty.write(b, r))
   const leave = () => { audio?.kill(); hold.proc?.kill(); try { if (fs.readFileSync(ALIVE, 'utf8') === me) fs.unlinkSync(ALIVE) } catch {}; tty.write('\x1b[?2026l\x1b[?25h\x1b[?1049l') }
@@ -284,17 +356,22 @@ async function view(files, opts) {
         const v = time.toFixed(2) + 's'
         note = '  copied ' + v; tty.write(`\x1b]52;c;${Buffer.from(v).toString('base64')}\x07` + status())
       }
+      else if (k === 'o') {
+        const f = forPlayer(list[pos], full)
+        paused = true; again(); note = '  opened ' + (f === list[pos] ? 'in player' : path.basename(f))
+        openOutside(f, () => { note = '  could not open the player'; tty.write(status()) })
+      }
       else if (k === 'r') { paused = false; seek(0) }
       else if (k === 'm') { muted = !muted; again() }
-      else if (k === '.') { paused = true; seek(time + 1 / 30) }
-      else if (k === ',') { paused = true; seek(time - 1 / 30) }
+      else if (k === '.') { paused = true; seek(time + 1 / info.fps) }
+      else if (k === ',') { paused = true; seek(time - 1 / info.fps) }
     }
   })
   let resize; tty.on('resize', () => { stats.resizes = (stats.resizes || 0) + 1; clearTimeout(resize); resize = setTimeout(again, 200) })
   const beat = () => fs.writeFileSync(ALIVE, me)
   setInterval(() => {
     beat()
-    try { const r = JSON.parse(fs.readFileSync(REQUEST, 'utf8')); fs.unlinkSync(REQUEST); if (r.close) { stop = true; again() } else { list = r.files; pos = 0; go(0) } } catch {}
+    try { const r = JSON.parse(fs.readFileSync(REQUEST, 'utf8')); fs.unlinkSync(REQUEST); if (r.close) { stop = true; again() } else { list = r.files; full = r.full; pos = 0; go(0) } } catch {}
   }, 400).unref()
   process.on('exit', leave); process.on('SIGHUP', () => process.exit()); process.on('SIGTERM', () => process.exit())
 
@@ -305,27 +382,24 @@ async function view(files, opts) {
   const status = () => {
     const name = path.basename(list[pos]), many = list.length > 1 ? ` ${pos + 1}/${list.length}` : ''
     const bar = kind(list[pos]) === 'video'
-      ? `${paused ? '❚❚' : '▶'} ${time.toFixed(2)}s / ${info.duration.toFixed(1)}s${muted ? ' muted' : ''}  ${zoom.by > 1 ? `${zoom.by}x wasd ` : ''}space ←→ , . z c m r q`
+      ? `${paused ? '❚❚' : '▶'} ${time.toFixed(2)}s / ${info.duration.toFixed(1)}s${muted ? ' muted' : ''}  ${zoom.by > 1 ? `${zoom.by}x wasd ` : ''}o player  space ←→ , . z c m r q`
       : `${info.width}x${info.height}  ${zoom.by > 1 ? `${zoom.by}x wasd ` : ''}z ${list.length > 1 ? 'n p ' : ''}q`
     const s = `${bar}  ${name}${many}${note}`
     return `\x1b[${tty.rows};1H\x1b[0;2m${s.slice(0, tty.columns - 1)}\x1b[0m\x1b[K`
   }
 
-  const paint = async (rgb, w, h, col, colors) => {
-    const t0 = performance.now()
-    const { index, palette } = toIndexed(rgb, w * h, colors)
-    const parts = ['\x1b[?2026h']
-    for (let y = 0, i = 0; y < h; y += STRIP, i++) {
-      const y1 = Math.min(h, y + STRIP), strip = Buffer.from(index.buffer, y * w, (y1 - y) * w)
-      if (shown[i] && shown[i].equals(strip)) continue // unchanged since the last frame
-      shown[i] = strip
-      parts.push(`\x1b[${1 + Math.round(y / cell[1])};${col}H`, sixel(index, w, y, y1, palette))
-    }
-    parts.push(status(), '\x1b[?2026l')
-    stats.encode = (stats.encode || 0) + performance.now() - t0
-    await write(Buffer.concat(parts.map((x) => (typeof x === 'string' ? Buffer.from(x) : x))))
+  // The terminal takes in everything after 2026h without showing it, until 2026l
+  const load = (strips, col) => write(Buffer.concat(['\x1b[?2026h',
+    ...strips.flatMap(([i, bytes]) => [`\x1b[${1 + Math.round((i * STRIP) / cell[1])};${col}H`, bytes]),
+    status()].map((x) => (typeof x === 'string' ? Buffer.from(x) : x))))
+  const reveal = () => write('\x1b[?2026l')
+  const show = async (strips, col) => { await load(strips, col); await reveal() }
+
+  const paint = async (rgb, w, h, col) => {
+    const { index, palette } = toIndexed(rgb, w * h)
+    await show(changed(index, w, h, palette, []), col)
     await drawn()
-    stats.shown++; stats.ms += performance.now() - t0
+    stats.shown++
   }
 
   // Test hook: --keys "z d c" presses each key in turn, then quits
@@ -338,41 +412,53 @@ async function view(files, opts) {
       const maxW = tty.columns * cell[0], maxH = (tty.rows - 1) * cell[1]
       const [w, h] = fit(info.width, info.height, maxW, maxH, zoom.by > 1), crop = cropFor(zoom)
       const col = 1 + Math.max(0, Math.floor((maxW - w) / 2 / cell[0]))
-      shown = [] // color numbers start over each time, so nothing carries over
       const now = [file, w, h, col, tty.columns, tty.rows].join('|')
       if (layout !== now) { layout = now; tty.write('\x1b[2J' + status()) }
-      const colors = newPalette()
       if (kind(file) === 'image') {
         const rgb = await readImage(file, w, h, crop)
-        if (fresh()) await paint(rgb, w, h, col, colors)
+        if (fresh()) await paint(rgb, w, h, col)
         if (opts.bench) break
         while (fresh()) await sleep(40)
         continue
       }
       if (paused || time >= info.duration - 0.1) {
         const rgb = await readFrame(file, time, w, h, crop)
-        if (fresh() && rgb.length === w * h * 3) await paint(rgb, w, h, col, colors)
+        if (fresh() && rgb.length === w * h * 3) await paint(rgb, w, h, col)
         tty.write(status())
         while (fresh()) await sleep(40)
         continue
       }
       const pal = await videoPalette(file)
       if (!fresh()) continue
-      const from = time; let begin = 0, n = 0
-      for await (const rgb of frames(file, pal, from, opts.fps, w, h, crop, hold)) {
-        if (!fresh()) break
+      const from = time, fps = opts.fps || info.fps, step = 1000 / fps, pending = new Map() // strips of skipped frames wait here
+      const film = hold.proc = encoder({ file, pal, from, fps, w, h, crop })
+      let begin = 0, out = 0
+      await film.filled(4)
+      for (let n = 0; fresh(); n++) {
+        const strips = await film.take()
+        if (!strips || !fresh()) break
+        for (const [i, bytes] of strips) pending.set(i, bytes)
         if (!begin) {
-          if (info.audio && !muted) audio = spawn('ffplay', ['-nodisp', '-autoexit', '-loglevel', 'quiet', '-ss', String(from), file], { windowsHide: true, stdio: 'ignore' }).on('error', () => {})
+          if (info.audio && !muted) audio = spawn('ffplay', ['-nodisp', '-vn', '-autoexit', '-loglevel', 'quiet', '-ss', String(from), file], { windowsHide: true, stdio: 'ignore' }).on('error', () => {})
           begin = performance.now() + (audio ? 150 : 0) // ffplay needs a moment before sound comes out
         }
-        const due = begin + (n++ * 1000) / opts.fps, late = performance.now() - due
-        if (late > 1000 / opts.fps) { stats.skipped++; continue }
-        if (late < 0) await sleep(-late)
+        const due = begin + n * step
+        if (performance.now() - due > step) { stats.skipped++; continue }
+        await until(out + Math.min(10, step * 0.3)) // time to paint the last frame before holding the screen again
         if (!fresh()) break
-        time = Math.min(info.duration, from + (n - 1) / opts.fps)
-        await paint(rgb, w, h, col, colors)
+        const t0 = performance.now()
+        time = Math.min(info.duration, from + n / fps)
+        await load([...pending], col)
+        await drawn() // taken in, so showing it is instant
+        pending.clear()
+        stats.shown++; stats.ms += performance.now() - t0
+        await until(due)
+        await reveal()
+        out = performance.now()
+        stats.late = Math.max(stats.late || 0, out - due); if (out - due > 3) stats.lateFrames = (stats.lateFrames || 0) + 1
         if (opts.bench && performance.now() - begin > opts.bench * 1000) { stop = true; break }
       }
+      if (fresh() && pending.size) await show([...pending], col)
       if (fresh()) { time = info.duration; paused = false; silence(); tty.write(status()); while (fresh()) await sleep(40) }
     } catch (e) {
       if (!fresh()) continue
@@ -392,15 +478,15 @@ function openPane(files, opts) {
   fs.mkdirSync(DIR, { recursive: true })
   const what = path.basename(files[0]) + (files.length > 1 ? ` (+${files.length - 1} more, n/p to switch)` : '')
   if (owner()) {
-    send({ files })
+    send({ files, full: opts.full })
     return console.log('Showing ' + what + ' in the open viewer.')
   }
   try { fs.unlinkSync(REQUEST) } catch {}
   fs.writeFileSync(ALIVE, 'opening') // claims the slot until the pane is up
   const listFile = path.join(DIR, 'list.json') // a file, because wt splits its command line on ";"
-  fs.writeFileSync(listFile, JSON.stringify({ files }))
+  fs.writeFileSync(listFile, JSON.stringify({ files, full: opts.full }))
   const args = ['-w', '0', 'split-pane', '-V', '-s', '0.5', '--title', 'media', 'cmd', '/c', 'node', fileURLToPath(import.meta.url), '--list', listFile,
-    '--fps', String(opts.fps), ...(opts.bench ? ['--bench', String(opts.bench)] : []), ...(opts.keys ? ['--keys', opts.keys.join(' ')] : []), ...(opts.mute ? ['--mute'] : [])]
+    ...(opts.fps ? ['--fps', String(opts.fps)] : []), ...(opts.bench ? ['--bench', String(opts.bench)] : []), ...(opts.keys ? ['--keys', opts.keys.join(' ')] : []), ...(opts.mute ? ['--mute'] : [])]
   args.push('&', 'exit', '0') // Windows Terminal keeps a pane open unless its command ends with 0
   if (!opts.focus) args.push(';', 'move-focus', 'left')
   const p = spawn('wt.exe', args, { detached: true, stdio: 'ignore' })
@@ -409,9 +495,10 @@ function openPane(files, opts) {
   console.log('Opened ' + what + (opts.focus ? '. q closes it.' : '. Alt+Right moves to it, q closes it.'))
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  const opts = { fps: 30 }, rest = []
-  let files
+if (!isMainThread && workerData?.encode) await encodeAhead(workerData.encode)
+else if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  const opts = {}, rest = []
+  let files, fullFile
   const a = process.argv.slice(2)
   try {
     while (a.length) {
@@ -419,15 +506,17 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       if (x === '--pane') opts.pane = true
       else if (x === '--close') opts.close = true
       else if (x === '--focus') opts.focus = true
+      else if (x === '--full') fullFile = resolveArgs([a.shift() ?? ''])[0]
       else if (x === '--mute') opts.mute = true
       else if (x === '--fps') opts.fps = Math.max(1, Math.min(60, Number(a.shift()) || 30))
       else if (x === '--bench') opts.bench = Number(a.shift()) || 5
       else if (x === '--keys') opts.keys = a.shift().split(' ').map((k) => (k === 'space' ? ' ' : k))
-      else if (x === '--list') files = JSON.parse(fs.readFileSync(a.shift(), 'utf8')).files
+      else if (x === '--list') ({ files, full: opts.full } = JSON.parse(fs.readFileSync(a.shift(), 'utf8')))
       else rest.push(x)
     }
     if (opts.close) { if (owner()) { send({ close: true }); console.log('Closed the viewer.') } else console.log('No viewer is open.'); process.exit(0) }
     files ??= resolveArgs(rest.length ? rest : ['.'])
+    if (fullFile) opts.full = { [files[0]]: fullFile }
     if (opts.pane) openPane(files, opts)
     else await view(files, opts)
   } catch (e) {
