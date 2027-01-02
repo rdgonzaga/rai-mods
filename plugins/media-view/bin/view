@@ -1,0 +1,6 @@
+#!/bin/sh
+# Same as view.cmd, for Git Bash.
+V="$(cd "$(dirname "$0")/.." && pwd -W)/viewer.mjs"
+node "$V" --close | grep -q Closed && sleep 3
+if [ $# -eq 0 ]; then exec node "$V" --pane --focus --last
+else exec node "$V" --pane --focus "$@"; fi

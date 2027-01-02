@@ -6,6 +6,7 @@ Needs Windows Terminal 1.22 or newer, Node, and ffmpeg (`winget install Gyan.FFm
 
 - `/view path/to/file.mp4` opens one file. `/view some/folder` opens everything in it, newest first. `/view` alone uses the current folder.
 - Claude can open files too: `node viewer.mjs --pane <file>`. Each terminal tab has its own viewer: a new file replaces what it shows, and `--close` closes it. If you're in another tab, it waits and opens when you come back to the one that asked (it can't tell when if you've renamed that tab by hand). Showing a small preview? Add `--full <file>` and `o` opens that one. `--pane --last` shows this tab's last file again, or the newest from any tab if this one has none.
+- From any shell: put `bin/` on your PATH, then `view <path>`, or `view` alone for the last file shown.
 
 | Key | Does |
 |---|---|

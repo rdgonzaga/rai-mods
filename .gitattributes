@@ -1,0 +1,2 @@
+plugins/media-view/bin/view text eol=lf
+plugins/media-view/bin/view.cmd text eol=crlf
