@@ -1,5 +1,9 @@
 // node tests/viewer.check.mjs: decodes the viewer's own sixel and compares it with the source pixels.
 import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { cropFor, fit, forPlayer, readFrame, readImage, resolveArgs, sixel, toIndexed, probe } from '../viewer.mjs'
 
@@ -36,6 +40,29 @@ assert.equal(forPlayer('a.mp4'), 'a.mp4')
 assert.equal(forPlayer('a.mp4', { 'a.mp4': here }), here)
 assert.equal(forPlayer('b.mp4', { 'a.mp4': here }), 'b.mp4')
 assert.equal(forPlayer('a.mp4', { 'a.mp4': 'gone.mp4' }), 'a.mp4')
+
+// Each terminal tab has its own viewer: tab B must not see, feed or close tab A's
+const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'media-view-check-'))
+const slot = (tab) => path.join(temp, 'claude-media-view', 'tab-' + tab)
+const cli = (tab, ...args) => spawnSync(process.execPath, [path.join(path.dirname(here), '..', 'viewer.mjs'), ...args],
+  { encoding: 'utf8', env: { ...process.env, TEMP: temp, TMP: temp, TMPDIR: temp, WT_SESSION: tab } }).stdout.trim()
+const alive = (tab, who) => { fs.mkdirSync(slot(tab), { recursive: true }); fs.writeFileSync(path.join(slot(tab), 'alive'), who) }
+const pic = path.join(temp, 'a.png'); fs.writeFileSync(pic, '')
+alive('A', '123')
+assert.equal(cli('B', '--close'), 'No viewer is open.')
+assert.match(cli('A', '--pane', pic), /in the open viewer/)
+assert.deepEqual(JSON.parse(fs.readFileSync(path.join(slot('A'), 'request.json'), 'utf8')).files, [pic])
+alive('A', '123')
+assert.equal(cli('A', '--close'), 'Closed the viewer.')
+// Still waiting for its tab: a new file replaces the one that would have opened, and --close calls it off
+alive('C', 'waiting')
+assert.match(cli('C', '--pane', pic), /when you're back in this tab/)
+assert.deepEqual(JSON.parse(fs.readFileSync(path.join(slot('C'), 'list.json'), 'utf8')).files, [pic])
+alive('C', 'waiting')
+assert.equal(cli('C', '--close'), 'Closed the viewer.')
+assert.ok(!fs.existsSync(path.join(slot('C'), 'alive')))
+fs.rmSync(temp, { recursive: true })
+
 const file = process.argv[2]
 if (file) {
   const i = probe(file), [w, h] = fit(i.width, i.height, 900, 900), t = performance.now()

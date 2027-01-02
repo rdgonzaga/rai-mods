@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Image and video viewer for terminals with Sixel graphics (Windows Terminal 1.22+).
 //   node viewer.mjs <file|folder>...            view in this terminal
-//   node viewer.mjs --pane [--focus] <file>...  view in a split pane, reusing one that's open
+//   node viewer.mjs --pane [--focus] <file>...  view in a split pane, reusing one that's open in this tab
 //   ... --full <file>                         the o key opens this one instead (when <file> is a small preview)
 //   node viewer.mjs --close                     close that pane
 // ffmpeg decodes, ffplay plays the sound. No npm packages.
@@ -16,17 +16,23 @@ const IMAGE = new Set(['.png', '.jpg', '.jpeg', '.webp', '.bmp', '.avif', '.tif'
 const VIDEO = new Set(['.mp4', '.mov', '.webm', '.mkv', '.m4v', '.avi', '.gif'])
 const SKIP = new Set(['node_modules', '.git', '.venv', '$RECYCLE.BIN'])
 const DIR = path.join(os.tmpdir(), 'claude-media-view')
-const ALIVE = path.join(DIR, 'alive')
-const REQUEST = path.join(DIR, 'request.json')
+// One viewer per terminal tab. The viewer's own pane has another WT_SESSION, so --slot tells it whose it is.
+const slotArg = process.argv.indexOf('--slot')
+const SLOT = (slotArg > 0 ? process.argv[slotArg + 1] : process.env.WT_SESSION || 'none').replace(/[^\w-]/g, '')
+const TAB = path.join(DIR, 'tab-' + SLOT)
+const ALIVE = path.join(TAB, 'alive')
+const REQUEST = path.join(TAB, 'request.json')
+const LIST = path.join(TAB, 'list.json') // a file, because wt splits its command line on ";"
 const STRIP = 60 // px: 3 text rows of 20 px and 10 sixel bands of 6 px, so strips line up with both
 
 const kind = (f) => (VIDEO.has(path.extname(f).toLowerCase()) ? 'video' : 'image')
 const isMedia = (f) => IMAGE.has(path.extname(f).toLowerCase()) || VIDEO.has(path.extname(f).toLowerCase())
-/** Pid of the viewer that's open, 'opening' while its pane starts, or null. */
+/** Pid of the viewer that's open, or null. Before there is one: 'starting', then 'waiting' while another
+    tab is in front, then 'opening' while the pane starts. */
 export function owner(file = ALIVE) {
   try {
     const who = fs.readFileSync(file, 'utf8')
-    return Date.now() - fs.statSync(file).mtimeMs < (who === 'opening' ? 6000 : 2500) ? who : null
+    return Date.now() - fs.statSync(file).mtimeMs < (/^\d+$/.test(who) ? 2500 : 6000) ? who : null
   } catch { return null }
 }
 const send = (msg) => { fs.writeFileSync(REQUEST + '.tmp', JSON.stringify(msg)); fs.renameSync(REQUEST + '.tmp', REQUEST) }
@@ -306,9 +312,9 @@ function encoder(job) {
 async function view(files, opts) {
   const tty = process.stdout
   if (!tty.isTTY || !process.stdin.isTTY) throw new Error('Run this in a terminal, or add --pane.')
-  fs.mkdirSync(DIR, { recursive: true })
+  fs.mkdirSync(TAB, { recursive: true })
   const me = String(process.pid), other = owner()
-  if (other && other !== 'opening') { send({ files, full: opts.full }); return } // one viewer at a time
+  if (/^\d+$/.test(other)) { send({ files, full: opts.full }); return } // one viewer at a time
   fs.writeFileSync(ALIVE, me)
   let list = files, full = opts.full, pos = 0, info, time = 0, paused = false, muted = opts.mute, stop = false, turn = 0
   let cell = [10, 20], canSixel = null, layout = '', zoom = { by: 1, x: 0.5, y: 0.5 }, audio = null, hold = {}, note = '', stats = { shown: 0, skipped: 0, ms: 0, acks: 0 }
@@ -474,25 +480,48 @@ async function view(files, opts) {
 
 // ---------- opening the pane ----------
 
-function openPane(files, opts) {
-  fs.mkdirSync(DIR, { recursive: true })
+/** The options the viewer in the pane needs too. */
+const flags = (o) => [...(o.fps ? ['--fps', String(o.fps)] : []), ...(o.bench ? ['--bench', String(o.bench)] : []), ...(o.keys ? ['--keys', o.keys.join(' ')] : []), ...(o.mute ? ['--mute'] : [])]
+
+async function openPane(files, opts) {
+  fs.mkdirSync(TAB, { recursive: true })
   const what = path.basename(files[0]) + (files.length > 1 ? ` (+${files.length - 1} more, n/p to switch)` : '')
-  if (owner()) {
+  const later = () => console.log(`Another tab is in front, so ${what} opens when you're back in this tab.`)
+  const now = owner(), list = JSON.stringify({ files, full: opts.full })
+  if (now === 'starting' || now === 'waiting') { fs.writeFileSync(LIST, list); return later() }
+  if (now) {
     send({ files, full: opts.full })
     return console.log('Showing ' + what + ' in the open viewer.')
   }
   try { fs.unlinkSync(REQUEST) } catch {}
-  fs.writeFileSync(ALIVE, 'opening') // claims the slot until the pane is up
-  const listFile = path.join(DIR, 'list.json') // a file, because wt splits its command line on ";"
-  fs.writeFileSync(listFile, JSON.stringify({ files, full: opts.full }))
-  const args = ['-w', '0', 'split-pane', '-V', '-s', '0.5', '--title', 'media', 'cmd', '/c', 'node', fileURLToPath(import.meta.url), '--list', listFile,
-    ...(opts.fps ? ['--fps', String(opts.fps)] : []), ...(opts.bench ? ['--bench', String(opts.bench)] : []), ...(opts.keys ? ['--keys', opts.keys.join(' ')] : []), ...(opts.mute ? ['--mute'] : [])]
+  fs.writeFileSync(ALIVE, 'starting') // claims the slot until the pane is up
+  fs.writeFileSync(LIST, list)
+  spawn(process.execPath, [fileURLToPath(import.meta.url), '--slot', SLOT, '--wait', String(process.pid), ...flags(opts), ...(opts.focus ? ['--focus'] : [])], { detached: true, stdio: 'ignore', windowsHide: true }).unref()
+  // Stay until the waiter has found this tab: it looks for it from this process up
+  while (owner() === 'starting') await sleep(50)
+  const state = owner()
+  if (state === 'waiting') return later()
+  if (!state) throw new Error('The viewer did not open. Is Windows Terminal (wt.exe) installed?')
+  console.log('Opened ' + what + (opts.focus ? '. q closes it.' : '. Alt+Right moves to it, q closes it.'))
+}
+
+/** Runs on its own: splits the pane of process `from` once it's the active one, because wt can only split that. */
+async function splitWhenActive(from, opts) {
+  const claimed = () => { try { return ['starting', 'waiting'].includes(fs.readFileSync(ALIVE, 'utf8')) } catch { return false } }
+  const ps = spawn('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', fileURLToPath(new URL('pane-active.ps1', import.meta.url)), from, String(process.pid)],
+    { windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] })
+  let said = ''
+  ps.stdout.on('data', (d) => { said += d; if (/waiting/.test(said) && claimed()) fs.writeFileSync(ALIVE, 'waiting') })
+  const beat = setInterval(() => { if (claimed()) fs.utimesSync(ALIVE, new Date(), new Date()); else ps.kill() }, 1000) // --close removes the file
+  await new Promise((r) => { ps.on('error', () => { said = 'unknown'; r() }); ps.on('close', r) })
+  clearInterval(beat)
+  if (!claimed()) return
+  if (!/here|unknown/.test(said)) return fs.unlinkSync(ALIVE) // the tab was closed
+  fs.writeFileSync(ALIVE, 'opening')
+  const args = ['-w', '0', 'split-pane', '-V', '-s', '0.5', '--title', 'media', 'cmd', '/c', 'node', fileURLToPath(import.meta.url), '--slot', SLOT, '--list', LIST, ...flags(opts)]
   args.push('&', 'exit', '0') // Windows Terminal keeps a pane open unless its command ends with 0
   if (!opts.focus) args.push(';', 'move-focus', 'left')
-  const p = spawn('wt.exe', args, { detached: true, stdio: 'ignore' })
-  p.on('error', () => { console.error('Windows Terminal (wt.exe) was not found.'); process.exitCode = 1 })
-  p.unref()
-  console.log('Opened ' + what + (opts.focus ? '. q closes it.' : '. Alt+Right moves to it, q closes it.'))
+  spawn('wt.exe', args, { detached: true, stdio: 'ignore' }).on('error', () => fs.unlinkSync(ALIVE)).unref()
 }
 
 if (!isMainThread && workerData?.encode) await encodeAhead(workerData.encode)
@@ -505,6 +534,8 @@ else if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).h
       const x = a.shift()
       if (x === '--pane') opts.pane = true
       else if (x === '--close') opts.close = true
+      else if (x === '--slot') a.shift() // read at the top
+      else if (x === '--wait') opts.wait = a.shift()
       else if (x === '--focus') opts.focus = true
       else if (x === '--full') fullFile = resolveArgs([a.shift() ?? ''])[0]
       else if (x === '--mute') opts.mute = true
@@ -514,11 +545,14 @@ else if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).h
       else if (x === '--list') ({ files, full: opts.full } = JSON.parse(fs.readFileSync(a.shift(), 'utf8')))
       else rest.push(x)
     }
-    if (opts.close) { if (owner()) { send({ close: true }); console.log('Closed the viewer.') } else console.log('No viewer is open.'); process.exit(0) }
-    files ??= resolveArgs(rest.length ? rest : ['.'])
-    if (fullFile) opts.full = { [files[0]]: fullFile }
-    if (opts.pane) openPane(files, opts)
-    else await view(files, opts)
+    if (opts.close) { const who = owner(); if (who) { if (who === 'starting' || who === 'waiting') fs.unlinkSync(ALIVE); else send({ close: true }); console.log('Closed the viewer.') } else console.log('No viewer is open.'); process.exit(0) }
+    if (opts.wait) await splitWhenActive(opts.wait, opts)
+    else {
+      files ??= resolveArgs(rest.length ? rest : ['.'])
+      if (fullFile) opts.full = { [files[0]]: fullFile }
+      if (opts.pane) await openPane(files, opts)
+      else await view(files, opts)
+    }
   } catch (e) {
     console.error(e.message); process.exitCode = 1
     if (process.stdout.isTTY && a.length === 0 && process.argv.includes('--list')) await sleep(6000) // time to read it before the pane closes

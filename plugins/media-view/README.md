@@ -5,7 +5,7 @@ View images and videos, with sound, in a split pane beside Claude Code. Real pix
 Needs Windows Terminal 1.22 or newer, Node, and ffmpeg (`winget install Gyan.FFmpeg`).
 
 - `/view path/to/file.mp4` opens one file. `/view some/folder` opens everything in it, newest first. `/view` alone uses the current folder.
-- Claude can open files too: `node viewer.mjs --pane <file>`. Only one viewer is ever open: a new file replaces what it shows, and `--close` closes it. Showing a small preview? Add `--full <file>` and `o` opens that one.
+- Claude can open files too: `node viewer.mjs --pane <file>`. Each terminal tab has its own viewer: a new file replaces what it shows, and `--close` closes it. If you're in another tab, it waits and opens when you come back to the one that asked (it can't tell when if you've renamed that tab by hand). Showing a small preview? Add `--full <file>` and `o` opens that one.
 
 | Key | Does |
 |---|---|
