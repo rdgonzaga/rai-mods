@@ -61,6 +61,18 @@ assert.deepEqual(JSON.parse(fs.readFileSync(path.join(slot('C'), 'list.json'), '
 alive('C', 'waiting')
 assert.equal(cli('C', '--close'), 'Closed the viewer.')
 assert.ok(!fs.existsSync(path.join(slot('C'), 'alive')))
+// --last: this tab's last file, also when it went to a viewer that was already open
+const pic2 = path.join(temp, 'b.png'), pic3 = path.join(temp, 'c.png'); fs.writeFileSync(pic2, ''); fs.writeFileSync(pic3, '')
+const show = (tab, ...args) => { alive(tab, '123'); return cli(tab, '--pane', ...args) }
+show('A', pic); show('A', pic2); show('B', pic3)
+assert.match(show('A', '--last'), /Showing b\.png/)
+// A tab that has shown nothing borrows the newest, and looks again each time instead of sticking to it
+show('B', pic3)
+assert.match(show('D', '--last'), /Showing c\.png/)
+show('A', pic)
+assert.match(show('D', '--last'), /Showing a\.png/)
+show('D', pic2); show('A', pic)
+assert.match(show('D', '--last'), /Showing b\.png/)
 fs.rmSync(temp, { recursive: true })
 
 const file = process.argv[2]

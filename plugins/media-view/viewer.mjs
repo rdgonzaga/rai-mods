@@ -3,6 +3,7 @@
 //   node viewer.mjs <file|folder>...            view in this terminal
 //   node viewer.mjs --pane [--focus] <file>...  view in a split pane, reusing one that's open in this tab
 //   ... --full <file>                         the o key opens this one instead (when <file> is a small preview)
+//   node viewer.mjs --pane --last              view what this tab showed last (or any tab, if this one hasn't)
 //   node viewer.mjs --close                     close that pane
 // ffmpeg decodes, ffplay plays the sound. No npm packages.
 import { spawn, spawnSync } from 'node:child_process'
@@ -73,6 +74,24 @@ export function resolveArgs(args) {
   }
   if (!files.length) throw new Error('No images or videos in ' + args.map((a) => path.resolve(a)).join(', '))
   return files
+}
+
+/** What this tab showed last, or what any tab did if this one hasn't shown anything. That second kind is
+    marked `borrowed`, so it doesn't count as this tab's own and the next --last looks again. */
+function lastShown() {
+  const read = (tab) => {
+    try {
+      const f = path.join(DIR, tab, 'list.json'), l = JSON.parse(fs.readFileSync(f, 'utf8')), files = l.files.filter((x) => fs.existsSync(x))
+      return files.length && !l.borrowed ? { files, full: l.full, at: fs.statSync(f).mtimeMs } : null
+    } catch { return null }
+  }
+  const own = read(path.basename(TAB))
+  if (own) return own
+  let tabs = []
+  try { tabs = fs.readdirSync(DIR).filter((d) => d.startsWith('tab-')) } catch {}
+  const newest = tabs.map(read).filter(Boolean).sort((a, b) => b.at - a.at)[0]
+  if (!newest) throw new Error('Nothing has been shown yet. Give a file or folder.')
+  return { ...newest, borrowed: true }
 }
 
 /** What the o key opens: the full-quality file when the viewer was given one that exists, or the file itself. */
@@ -487,15 +506,15 @@ async function openPane(files, opts) {
   fs.mkdirSync(TAB, { recursive: true })
   const what = path.basename(files[0]) + (files.length > 1 ? ` (+${files.length - 1} more, n/p to switch)` : '')
   const later = () => console.log(`Another tab is in front, so ${what} opens when you're back in this tab.`)
-  const now = owner(), list = JSON.stringify({ files, full: opts.full })
-  if (now === 'starting' || now === 'waiting') { fs.writeFileSync(LIST, list); return later() }
+  const now = owner(), list = JSON.stringify({ files, full: opts.full, borrowed: opts.borrowed })
+  fs.writeFileSync(LIST, list) // also when a viewer is open, because --last reads it
+  if (now === 'starting' || now === 'waiting') return later()
   if (now) {
     send({ files, full: opts.full })
     return console.log('Showing ' + what + ' in the open viewer.')
   }
   try { fs.unlinkSync(REQUEST) } catch {}
   fs.writeFileSync(ALIVE, 'starting') // claims the slot until the pane is up
-  fs.writeFileSync(LIST, list)
   spawn(process.execPath, [fileURLToPath(import.meta.url), '--slot', SLOT, '--wait', String(process.pid), ...flags(opts), ...(opts.focus ? ['--focus'] : [])], { detached: true, stdio: 'ignore', windowsHide: true }).unref()
   // Stay until the waiter has found this tab: it looks for it from this process up
   while (owner() === 'starting') await sleep(50)
@@ -543,6 +562,7 @@ else if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).h
       else if (x === '--bench') opts.bench = Number(a.shift()) || 5
       else if (x === '--keys') opts.keys = a.shift().split(' ').map((k) => (k === 'space' ? ' ' : k))
       else if (x === '--list') ({ files, full: opts.full } = JSON.parse(fs.readFileSync(a.shift(), 'utf8')))
+      else if (x === '--last') ({ files, full: opts.full, borrowed: opts.borrowed } = lastShown())
       else rest.push(x)
     }
     if (opts.close) { const who = owner(); if (who) { if (who === 'starting' || who === 'waiting') fs.unlinkSync(ALIVE); else send({ close: true }); console.log('Closed the viewer.') } else console.log('No viewer is open.'); process.exit(0) }
